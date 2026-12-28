@@ -78,6 +78,8 @@ def test_readme_matches_implemented_commands_and_status() -> None:
         "./paperless-portal-fetcher smoke",
         "./paperless-portal-fetcher backup",
         "./paperless-portal-fetcher retry",
+        "./paperless-portal-fetcher auth --account ID",
+        "./paperless-portal-fetcher fetch --account ID [--force]",
     ]:
         assert command in readme
     for spec in [
@@ -88,6 +90,8 @@ def test_readme_matches_implemented_commands_and_status() -> None:
         "docs/specs/operations.md",
         "docs/specs/implementation.md",
         "docs/adapters/fixture.md",
+        "docs/adapters/vrk.md",
+        "config.vrk.example.yaml",
     ]:
         assert (ROOT / spec).exists()
 
@@ -95,9 +99,25 @@ def test_readme_matches_implemented_commands_and_status() -> None:
 def test_sensitive_runtime_data_is_ignored_by_git_and_docker() -> None:
     gitignore = (ROOT / ".gitignore").read_text(encoding="utf-8").splitlines()
     dockerignore = (ROOT / ".dockerignore").read_text(encoding="utf-8").splitlines()
-    for required in [".env", "config.yaml", "data/", "handoff/", "*.sqlite3"]:
+    for required in [
+        ".env",
+        "config.yaml",
+        "data/",
+        "handoff/",
+        "*.sqlite3",
+        "playwright-report/",
+        "*.har",
+    ]:
         assert required in gitignore
-    for required in [".env", ".env.*", "config.yaml", "data", "handoff"]:
+    for required in [
+        ".env",
+        ".env.*",
+        "config.yaml",
+        "data",
+        "handoff",
+        "playwright-report",
+        "*.har",
+    ]:
         assert required in dockerignore
     assert "!.env.example" in dockerignore
     assert ".env.example" not in gitignore or ".env.*" in gitignore
@@ -109,6 +129,8 @@ def test_container_and_compose_security_baseline() -> None:
     assert "ARG UID" in dockerfile and "ARG GID" in dockerfile
     assert "@sha256:" in dockerfile
     assert "EXPOSE" not in dockerfile
+    assert "playwright install" in dockerfile
+    assert "PLAYWRIGHT_BROWSERS_PATH" in dockerfile
     compose = (ROOT / "compose.yaml").read_text(encoding="utf-8")
     assert "env_file:" in compose
     assert ".env" in compose

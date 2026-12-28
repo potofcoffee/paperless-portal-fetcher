@@ -9,6 +9,11 @@ defaults:
   max_document_bytes: 104857600
   max_attempts: 3
 
+# Optional per-adapter policy overrides keyed by registered adapter ID.
+adapters:
+  vrk:
+    minimum_interval_seconds: 86400
+
 accounts:
   - id: fixture-a
     adapter: fixture

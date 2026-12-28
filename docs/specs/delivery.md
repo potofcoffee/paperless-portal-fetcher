@@ -4,13 +4,14 @@ Status: implemented.
 
 ## Persistent state
 
-Use a versioned SQLite schema in the private `/data` mount. Use transactions, migrations with backup guidance and account-specific session directories. Persist at least:
+Use a versioned SQLite schema (currently v2) in the private `/data` mount. Use transactions, migrations with automatic pre-migration backups and account-specific session directories. Schema v2 adds a `run_gates` table keyed by `(adapter_id, account_id)` with separate `last_attempt_at`, `last_success_at`, `provider_cooldown_until` and `last_force_at`, plus account `last_outcome`, `last_skip_reason` and `last_incomplete_sources`; existing v1 rows are migrated with a backup. Persist at least:
 
 - Stable account and adapter identifiers; non-secret configuration identity.
 - Document remote ID and optional revision.
 - SHA-256 digest, byte count and deterministic output identity for validated downloads.
 - State, attempt count, safe error category, discovery and delivery timestamps.
-- Per-account last attempt, last complete successful scan, due time, health and cooldown.
+- Per-account last attempt, last complete successful scan, last success, due time, health and provider cooldown.
+- Reserved UTC start timestamps for rolling minimum-interval gates; reservations happen atomically under the account lock before portal contact and are consumed by failures, cancellation and crashes. Skips never advance last-success.
 
 No credentials, raw URLs, provider HTML or document bytes belong in the database. Private metadata, hashes and filenames remain local and are still sensitive.
 
@@ -43,6 +44,8 @@ SQLite and a filesystem watcher cannot share one transaction. With filesystem-on
 - Operator can explicitly retry an uncertain item after checking Paperless, acknowledging possible duplicate consumption. Retrying uses deterministic identity and normal validation.
 - Never overwrite a mismatched existing destination. Report conflict and keep evidence safely.
 - Clean stale temporary files only when they are known to be unreferenced; do not remove published files. Referenced staged bytes for pending or uncertain records are retained. Bound staging size with the configured document limit and report capacity exhaustion (`capacity_exceeded`) without partial publication.
+
+Account/run summary outcomes are `completed`, `partial`, `skipped`, `blocked` and `failed`; skips include a safe reason and next eligible UTC time. Adapter-reported coverage gaps (for example deferred unread/ambiguous rows or an unverified source path) render a run `partial`, never a successful empty run.
 
 This protocol favors complete delivery and visible failures rather than an impossible exactly-once promise. The normal terminal state is `handed_off`, meaning the file was published, not necessarily OCRed, imported, classified or retained by Paperless.
 

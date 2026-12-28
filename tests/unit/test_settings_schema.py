@@ -98,3 +98,16 @@ def test_schema_errors_are_reported() -> None:
         validate_settings({"type": "not-a-type"}, {})
     with pytest.raises(SettingsValidationError, match="additionalProperties"):
         validate_settings({"type": "object", "properties": {}, "additionalProperties": True}, {})
+
+
+def test_unique_items_is_enforced() -> None:
+    schema: dict[str, object] = {
+        "type": "object",
+        "additionalProperties": False,
+        "properties": {
+            "items": {"type": "array", "uniqueItems": True, "items": {"type": "string"}}
+        },
+    }
+    assert validate_settings(schema, {"items": ["a", "b"]}) == {"items": ["a", "b"]}
+    with pytest.raises(SettingsValidationError, match="must be unique"):
+        validate_settings(schema, {"items": ["a", "a"]})

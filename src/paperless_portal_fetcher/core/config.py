@@ -61,7 +61,8 @@ _DEFAULT_KEYS = frozenset(
 _ACCOUNT_KEYS = _DEFAULT_KEYS | frozenset(
     {"id", "adapter", "enabled", "output", "secrets", "settings"}
 )
-_TOP_LEVEL_KEYS = frozenset({"version", "defaults", "accounts"})
+_ADAPTER_CONFIG_KEYS = frozenset({"minimum_interval_seconds"})
+_TOP_LEVEL_KEYS = frozenset({"version", "defaults", "adapters", "accounts"})
 
 
 class _StrictYamlLoader(yaml.SafeLoader):
@@ -150,6 +151,13 @@ class AccountConfig:
     request_timeout_seconds: int
     max_document_bytes: int
     max_attempts: int
+    adapter_minimum_interval_seconds: int | None = None
+
+    @property
+    def scheduled_interval_seconds(self) -> int:
+        if self.adapter_minimum_interval_seconds is None:
+            return self.interval_seconds
+        return max(self.interval_seconds, self.adapter_minimum_interval_seconds)
 
 
 @dataclass(frozen=True)
@@ -157,6 +165,9 @@ class AppConfig:
     version: int
     defaults: Defaults
     accounts: tuple[AccountConfig, ...]
+    adapter_minimum_intervals: Mapping[str, int | None] = field(
+        default_factory=lambda: MappingProxyType({})
+    )
 
     def account(self, account_id: str) -> AccountConfig | None:
         for account in self.accounts:
@@ -166,6 +177,9 @@ class AppConfig:
 
     def enabled_accounts(self) -> tuple[AccountConfig, ...]:
         return tuple(account for account in self.accounts if account.enabled)
+
+    def minimum_interval_for(self, adapter_id: str) -> int | None:
+        return self.adapter_minimum_intervals.get(adapter_id)
 
     def __repr__(self) -> str:
         return (
@@ -297,6 +311,7 @@ def _parse_account(
     defaults: Defaults,
     registry: AdapterRegistry,
     environ: Mapping[str, str],
+    adapter_minimums: Mapping[str, int | None],
 ) -> AccountConfig:
     raw = _expect_mapping(raw_account, f"accounts[{index}]")
     path = f"accounts[{index}]"
@@ -382,6 +397,7 @@ def _parse_account(
             maximum=_MAX_ATTEMPTS,
             default=defaults.max_attempts,
         ),
+        adapter_minimum_interval_seconds=adapter_minimums.get(adapter_id),
     )
 
 
@@ -458,6 +474,49 @@ def parse_config(
         ),
     )
 
+    adapter_minimums: dict[str, int | None] = {
+        descriptor.adapter_id: descriptor.minimum_interval_seconds
+        for descriptor in registry.descriptors()
+    }
+    raw_adapters = top.get("adapters", {})
+    adapters_map = _expect_mapping(raw_adapters, "adapters")
+    for adapter_key, raw_adapter_config in adapters_map.items():
+        if not isinstance(adapter_key, str) or ADAPTER_ID_PATTERN.fullmatch(adapter_key) is None:
+            raise InvalidConfiguration("adapters keys must be valid adapter IDs")
+        if not registry.has(adapter_key):
+            raise InvalidConfiguration(f"adapters references unknown adapter {adapter_key!r}")
+        adapter_path = f"adapters.{adapter_key}"
+        adapter_config = _expect_mapping(raw_adapter_config, adapter_path)
+        _check_unknown_keys(adapter_config, _ADAPTER_CONFIG_KEYS, adapter_path)
+        descriptor = registry.descriptor(adapter_key)
+        configured_minimum = adapter_config.get("minimum_interval_seconds")
+        if configured_minimum is not None:
+            if (
+                not isinstance(configured_minimum, int)
+                or isinstance(configured_minimum, bool)
+                or configured_minimum <= 0
+            ):
+                raise InvalidConfiguration(
+                    f"{adapter_path}.minimum_interval_seconds must be a positive integer"
+                )
+            if configured_minimum > _MAX_INTERVAL_SECONDS:
+                raise InvalidConfiguration(
+                    f"{adapter_path}.minimum_interval_seconds must be between 1 "
+                    f"and {_MAX_INTERVAL_SECONDS}"
+                )
+            mandatory = descriptor.mandatory_minimum_interval_seconds
+            if mandatory is not None and configured_minimum < mandatory:
+                raise InvalidConfiguration(
+                    f"{adapter_path}.minimum_interval_seconds is below the mandatory "
+                    "provider minimum"
+                )
+            adapter_minimums[adapter_key] = configured_minimum
+        elif (
+            adapter_minimums.get(adapter_key) is None
+            and descriptor.mandatory_minimum_interval_seconds is not None
+        ):
+            adapter_minimums[adapter_key] = descriptor.mandatory_minimum_interval_seconds
+
     raw_accounts = top.get("accounts", [])
     if not isinstance(raw_accounts, list):
         raise InvalidConfiguration("accounts must be a list")
@@ -470,6 +529,7 @@ def parse_config(
             defaults=defaults,
             registry=registry,
             environ=environ,
+            adapter_minimums=adapter_minimums,
         )
         if account.id in seen_ids:
             raise InvalidConfiguration(f"duplicate account ID {account.id!r}")
@@ -484,4 +544,9 @@ def parse_config(
                     f"account outputs overlap between {first.id!r} and {second.id!r}"
                 )
 
-    return AppConfig(version=1, defaults=defaults, accounts=tuple(accounts))
+    return AppConfig(
+        version=1,
+        defaults=defaults,
+        accounts=tuple(accounts),
+        adapter_minimum_intervals=MappingProxyType(adapter_minimums),
+    )

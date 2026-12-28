@@ -49,6 +49,7 @@ def test_help_works_from_another_directory_without_configuration(tmp_path: Path)
         "fetch --all",
         "fetch --account ID",
         "test-account --account ID",
+        "auth --account ID",
         "adapters list",
         "retry --account ID",
         "backup DESTINATION",
@@ -112,3 +113,18 @@ def test_script_passes_shell_syntax_and_exports_host_identity(tmp_path: Path) ->
     )
     assert result.returncode == 0
     assert os.access(script, os.X_OK)
+
+
+def test_script_rejects_force_with_all_without_contacting_docker(tmp_path: Path) -> None:
+    repository = _copy_script_assets(tmp_path)
+    elsewhere = tmp_path / "caller"
+    elsewhere.mkdir()
+    result = subprocess.run(
+        [_bash(), str(repository / "paperless-portal-fetcher"), "fetch", "--all", "--force"],
+        cwd=elsewhere,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 1
+    assert "--force is only supported with --account ID" in result.stderr

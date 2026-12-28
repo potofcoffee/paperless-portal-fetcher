@@ -26,3 +26,9 @@ tests
 AGENTS.md
 
 .uv-cache
+
+playwright-report
+test-results
+screenshots
+*.har
+*.trace.zip

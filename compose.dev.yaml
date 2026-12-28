@@ -13,6 +13,7 @@ services:
       PYTHONDONTWRITEBYTECODE: "1"
       HOME: /tmp
       XDG_CACHE_HOME: /tmp/.cache
+    shm_size: "256m"
     security_opt:
       - no-new-privileges:true
     cap_drop:

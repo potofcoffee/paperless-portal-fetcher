@@ -25,3 +25,10 @@ build/
 *.egg-info/
 
 .uv-cache/
+
+# Browser debugging artifacts (never commit/collect by default)
+playwright-report/
+test-results/
+screenshots/
+*.har
+*.trace.zip

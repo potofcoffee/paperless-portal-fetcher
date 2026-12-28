@@ -4,17 +4,18 @@
 from __future__ import annotations
 
 import contextlib
+import json
 import os
 import sqlite3
 import uuid
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from .errors import StateConflict, StateError
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 _MIGRATION_1: tuple[str, ...] = (
     """
@@ -73,7 +74,33 @@ _MIGRATION_1: tuple[str, ...] = (
     "CREATE INDEX idx_documents_account_state ON documents(account_id, state)",
 )
 
-_MIGRATIONS: dict[int, tuple[str, ...]] = {1: _MIGRATION_1}
+_MIGRATION_2: tuple[str, ...] = (
+    "ALTER TABLE accounts ADD COLUMN last_outcome TEXT",
+    "ALTER TABLE accounts ADD COLUMN last_skip_reason TEXT",
+    "ALTER TABLE accounts ADD COLUMN last_incomplete_sources TEXT",
+    """
+    CREATE TABLE run_gates (
+        adapter_id TEXT NOT NULL,
+        account_id TEXT NOT NULL,
+        last_attempt_at TEXT,
+        last_success_at TEXT,
+        provider_cooldown_until TEXT,
+        last_force_at TEXT,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (adapter_id, account_id)
+    )
+    """,
+    """
+    INSERT INTO run_gates(
+        adapter_id, account_id, last_attempt_at, last_success_at,
+        provider_cooldown_until, updated_at
+    )
+    SELECT adapter_id, account_id, last_attempt_at, last_scan_at, cooldown_until, updated_at
+    FROM accounts
+    """,
+)
+
+_MIGRATIONS: dict[int, tuple[str, ...]] = {1: _MIGRATION_1, 2: _MIGRATION_2}
 
 
 def utc_now() -> datetime:
@@ -113,6 +140,44 @@ class AccountRecord:
     cooldown_until: datetime | None
     last_error_category: str | None
     consecutive_failures: int
+    last_outcome: str | None = None
+    last_skip_reason: str | None = None
+    last_incomplete_sources: tuple[dict[str, object], ...] = ()
+
+
+@dataclass(frozen=True)
+class RunGateRecord:
+    adapter_id: str
+    account_id: str
+    last_attempt_at: datetime | None
+    last_success_at: datetime | None
+    provider_cooldown_until: datetime | None
+    last_force_at: datetime | None
+
+
+@dataclass(frozen=True)
+class GateReservation:
+    allowed: bool
+    reason: str | None
+    next_eligible_at: datetime | None
+    gate: RunGateRecord
+
+
+def _parse_incomplete_sources(raw: str | None) -> tuple[dict[str, object], ...]:
+    if raw is None or raw == "":
+        return ()
+    try:
+        parsed = json.loads(raw)
+    except ValueError as exc:
+        raise StateError("stored source coverage is invalid") from exc
+    if not isinstance(parsed, list):
+        raise StateError("stored source coverage is invalid")
+    result: list[dict[str, object]] = []
+    for item in parsed:
+        if not isinstance(item, dict) or not all(isinstance(key, str) for key in item):
+            raise StateError("stored source coverage is invalid")
+        result.append(dict(item))
+    return tuple(result)
 
 
 @dataclass(frozen=True)
@@ -360,6 +425,12 @@ class StateStore:
 
     @staticmethod
     def _account_record(row: sqlite3.Row) -> AccountRecord:
+        keys = set(row.keys())
+        last_outcome = row["last_outcome"] if "last_outcome" in keys else None
+        last_skip_reason = row["last_skip_reason"] if "last_skip_reason" in keys else None
+        raw_incomplete = (
+            row["last_incomplete_sources"] if "last_incomplete_sources" in keys else None
+        )
         return AccountRecord(
             account_id=str(row["account_id"]),
             adapter_id=str(row["adapter_id"]),
@@ -374,7 +445,281 @@ class StateStore:
             cooldown_until=from_iso(row["cooldown_until"]),
             last_error_category=row["last_error_category"],
             consecutive_failures=int(row["consecutive_failures"]),
+            last_outcome=str(last_outcome) if last_outcome is not None else None,
+            last_skip_reason=str(last_skip_reason) if last_skip_reason is not None else None,
+            last_incomplete_sources=_parse_incomplete_sources(
+                str(raw_incomplete) if raw_incomplete is not None else None
+            ),
         )
+
+    @staticmethod
+    def _gate_record(row: sqlite3.Row) -> RunGateRecord:
+        return RunGateRecord(
+            adapter_id=str(row["adapter_id"]),
+            account_id=str(row["account_id"]),
+            last_attempt_at=from_iso(row["last_attempt_at"]),
+            last_success_at=from_iso(row["last_success_at"]),
+            provider_cooldown_until=from_iso(row["provider_cooldown_until"]),
+            last_force_at=from_iso(row["last_force_at"]),
+        )
+
+    def get_gate(self, adapter_id: str, account_id: str) -> RunGateRecord | None:
+        row = self._conn.execute(
+            "SELECT * FROM run_gates WHERE adapter_id = ? AND account_id = ?",
+            (adapter_id, account_id),
+        ).fetchone()
+        return self._gate_record(row) if row is not None else None
+
+    def reserve_run_slot(
+        self,
+        adapter_id: str,
+        account_id: str,
+        *,
+        required_interval_seconds: int | None,
+        now: datetime,
+        force: bool,
+    ) -> GateReservation:
+        """Atomically check and reserve the next live-contact start timestamp."""
+
+        if required_interval_seconds is not None and required_interval_seconds <= 0:
+            raise StateError("required interval must be positive")
+        timestamp = to_iso(now)
+        try:
+            with self._transaction():
+                row = self._conn.execute(
+                    "SELECT * FROM run_gates WHERE adapter_id = ? AND account_id = ?",
+                    (adapter_id, account_id),
+                ).fetchone()
+                if row is None:
+                    force_at = timestamp if force else None
+                    self._conn.execute(
+                        """
+                        INSERT INTO run_gates(
+                            adapter_id, account_id, last_attempt_at, last_success_at,
+                            provider_cooldown_until, last_force_at, updated_at
+                        ) VALUES (?, ?, ?, NULL, NULL, ?, ?)
+                        """,
+                        (adapter_id, account_id, timestamp, force_at, timestamp),
+                    )
+                    record = RunGateRecord(
+                        adapter_id=adapter_id,
+                        account_id=account_id,
+                        last_attempt_at=now,
+                        last_success_at=None,
+                        provider_cooldown_until=None,
+                        last_force_at=now if force else None,
+                    )
+                    next_after = (
+                        now + timedelta(seconds=required_interval_seconds)
+                        if required_interval_seconds is not None
+                        else now
+                    )
+                    return GateReservation(
+                        allowed=True,
+                        reason=None,
+                        next_eligible_at=next_after,
+                        gate=record,
+                    )
+                gate = self._gate_record(row)
+                min_next: datetime | None = None
+                if required_interval_seconds is not None and gate.last_attempt_at is not None:
+                    min_next = gate.last_attempt_at + timedelta(seconds=required_interval_seconds)
+                cooldown_blocked = (
+                    gate.provider_cooldown_until is not None and now < gate.provider_cooldown_until
+                )
+                timing_blocked = not force and min_next is not None and now < min_next
+                if cooldown_blocked or timing_blocked:
+                    if cooldown_blocked and timing_blocked and min_next is not None:
+                        assert gate.provider_cooldown_until is not None
+                        if gate.provider_cooldown_until >= min_next:
+                            reason = "provider_cooldown"
+                            next_eligible = gate.provider_cooldown_until
+                        else:
+                            reason = "minimum_interval"
+                            next_eligible = min_next
+                    elif cooldown_blocked:
+                        assert gate.provider_cooldown_until is not None
+                        reason = "provider_cooldown"
+                        next_eligible = gate.provider_cooldown_until
+                    else:
+                        assert min_next is not None
+                        reason = "minimum_interval"
+                        next_eligible = min_next
+                    return GateReservation(
+                        allowed=False,
+                        reason=reason,
+                        next_eligible_at=next_eligible,
+                        gate=gate,
+                    )
+                new_cooldown = None
+                if gate.provider_cooldown_until is not None and gate.provider_cooldown_until > now:
+                    new_cooldown = gate.provider_cooldown_until
+                new_force = now if force else gate.last_force_at
+                self._conn.execute(
+                    """
+                    UPDATE run_gates
+                    SET last_attempt_at = ?, provider_cooldown_until = ?, last_force_at = ?,
+                        updated_at = ?
+                    WHERE adapter_id = ? AND account_id = ?
+                    """,
+                    (
+                        timestamp,
+                        to_iso(new_cooldown) if new_cooldown is not None else None,
+                        to_iso(new_force) if new_force is not None else None,
+                        timestamp,
+                        adapter_id,
+                        account_id,
+                    ),
+                )
+                record = RunGateRecord(
+                    adapter_id=adapter_id,
+                    account_id=account_id,
+                    last_attempt_at=now,
+                    last_success_at=gate.last_success_at,
+                    provider_cooldown_until=new_cooldown,
+                    last_force_at=new_force,
+                )
+                next_after = (
+                    now + timedelta(seconds=required_interval_seconds)
+                    if required_interval_seconds is not None
+                    else now
+                )
+                return GateReservation(
+                    allowed=True,
+                    reason=None,
+                    next_eligible_at=next_after,
+                    gate=record,
+                )
+        except sqlite3.Error as exc:
+            raise StateError("timing gate state could not be reserved") from exc
+
+    def check_gate(
+        self,
+        adapter_id: str,
+        account_id: str,
+        *,
+        required_interval_seconds: int | None,
+        now: datetime,
+    ) -> GateReservation:
+        """Check timing and provider cooldown without consuming a collection slot."""
+
+        if required_interval_seconds is not None and required_interval_seconds <= 0:
+            raise StateError("required interval must be positive")
+        try:
+            row = self._conn.execute(
+                "SELECT * FROM run_gates WHERE adapter_id = ? AND account_id = ?",
+                (adapter_id, account_id),
+            ).fetchone()
+        except sqlite3.Error as exc:
+            raise StateError("timing gate state could not be read") from exc
+        if row is None:
+            empty = RunGateRecord(
+                adapter_id=adapter_id,
+                account_id=account_id,
+                last_attempt_at=None,
+                last_success_at=None,
+                provider_cooldown_until=None,
+                last_force_at=None,
+            )
+            next_after = (
+                now + timedelta(seconds=required_interval_seconds)
+                if required_interval_seconds is not None
+                else now
+            )
+            return GateReservation(True, None, next_after, empty)
+        gate = self._gate_record(row)
+        min_next: datetime | None = None
+        if required_interval_seconds is not None and gate.last_attempt_at is not None:
+            min_next = gate.last_attempt_at + timedelta(seconds=required_interval_seconds)
+        cooldown_blocked = (
+            gate.provider_cooldown_until is not None and now < gate.provider_cooldown_until
+        )
+        timing_blocked = min_next is not None and now < min_next
+        if cooldown_blocked or timing_blocked:
+            if cooldown_blocked and timing_blocked and min_next is not None:
+                assert gate.provider_cooldown_until is not None
+                if gate.provider_cooldown_until >= min_next:
+                    reason = "provider_cooldown"
+                    next_eligible = gate.provider_cooldown_until
+                else:
+                    reason = "minimum_interval"
+                    next_eligible = min_next
+            elif cooldown_blocked:
+                assert gate.provider_cooldown_until is not None
+                reason = "provider_cooldown"
+                next_eligible = gate.provider_cooldown_until
+            else:
+                assert min_next is not None
+                reason = "minimum_interval"
+                next_eligible = min_next
+            return GateReservation(False, reason, next_eligible, gate)
+        return GateReservation(True, None, None, gate)
+
+    def mark_gate_success(self, adapter_id: str, account_id: str, now: datetime) -> None:
+        timestamp = to_iso(now)
+        try:
+            with self._transaction():
+                self._conn.execute(
+                    """
+                    INSERT INTO run_gates(
+                        adapter_id, account_id, last_success_at, updated_at
+                    ) VALUES (?, ?, ?, ?)
+                    ON CONFLICT(adapter_id, account_id) DO UPDATE SET
+                        last_success_at = excluded.last_success_at,
+                        updated_at = excluded.updated_at
+                    """,
+                    (adapter_id, account_id, timestamp, timestamp),
+                )
+        except sqlite3.Error as exc:
+            raise StateError("timing gate success could not be recorded") from exc
+
+    def set_gate_cooldown(
+        self, adapter_id: str, account_id: str, until: datetime, now: datetime
+    ) -> None:
+        timestamp = to_iso(now)
+        try:
+            with self._transaction():
+                self._conn.execute(
+                    """
+                    INSERT INTO run_gates(
+                        adapter_id, account_id, provider_cooldown_until, updated_at
+                    ) VALUES (?, ?, ?, ?)
+                    ON CONFLICT(adapter_id, account_id) DO UPDATE SET
+                        provider_cooldown_until = excluded.provider_cooldown_until,
+                        updated_at = excluded.updated_at
+                    """,
+                    (adapter_id, account_id, to_iso(until), timestamp),
+                )
+        except sqlite3.Error as exc:
+            raise StateError("provider cooldown could not be recorded") from exc
+
+    def record_account_skip(
+        self,
+        account_id: str,
+        *,
+        now: datetime,
+        outcome: str,
+        skip_reason: str,
+        next_due_at: datetime | None,
+    ) -> None:
+        try:
+            with self._transaction():
+                self._conn.execute(
+                    """
+                    UPDATE accounts
+                    SET last_outcome = ?, last_skip_reason = ?, next_due_at = ?, updated_at = ?
+                    WHERE account_id = ?
+                    """,
+                    (
+                        outcome,
+                        skip_reason,
+                        to_iso(next_due_at) if next_due_at else None,
+                        to_iso(now),
+                        account_id,
+                    ),
+                )
+        except sqlite3.Error as exc:
+            raise StateError("account skip could not be recorded") from exc
 
     def mark_account_attempt(self, account_id: str, now: datetime) -> None:
         try:
@@ -397,7 +742,16 @@ class StateStore:
         error_category: str | None,
         cooldown_until: datetime | None,
         paused_reason: str | None,
+        outcome: str | None = None,
+        skip_reason: str | None = None,
+        incomplete_sources: Sequence[Mapping[str, object]] = (),
+        count_failure: bool | None = None,
     ) -> None:
+        incomplete_json = (
+            json.dumps([dict(item) for item in incomplete_sources], sort_keys=True)
+            if incomplete_sources
+            else None
+        )
         try:
             with self._transaction():
                 row = self._conn.execute(
@@ -406,26 +760,39 @@ class StateStore:
                 ).fetchone()
                 if row is None:
                     raise StateError("account record is missing")
-                failures = 0 if scan_completed else int(row["consecutive_failures"]) + 1
-                last_scan = to_iso(now) if scan_completed else None
+                current_failures = int(row["consecutive_failures"])
+                if scan_completed:
+                    failures = 0
+                elif count_failure is False:
+                    failures = current_failures
+                else:
+                    failures = current_failures + 1
+                timestamp = to_iso(now)
+                next_due = to_iso(next_due_at) if next_due_at else None
+                cooldown = to_iso(cooldown_until) if cooldown_until else None
                 if scan_completed:
                     self._conn.execute(
                         """
                         UPDATE accounts
                         SET last_scan_at = ?, next_due_at = ?, health = ?, paused_reason = ?,
                             cooldown_until = ?, last_error_category = ?,
-                            consecutive_failures = ?, updated_at = ?
+                            consecutive_failures = ?, updated_at = ?,
+                            last_outcome = COALESCE(?, last_outcome),
+                            last_skip_reason = ?, last_incomplete_sources = ?
                         WHERE account_id = ?
                         """,
                         (
-                            last_scan,
-                            to_iso(next_due_at) if next_due_at else None,
+                            timestamp,
+                            next_due,
                             health,
                             paused_reason,
-                            to_iso(cooldown_until) if cooldown_until else None,
+                            cooldown,
                             error_category,
                             failures,
-                            to_iso(now),
+                            timestamp,
+                            outcome,
+                            skip_reason,
+                            incomplete_json,
                             account_id,
                         ),
                     )
@@ -434,17 +801,22 @@ class StateStore:
                         """
                         UPDATE accounts
                         SET next_due_at = ?, health = ?, paused_reason = ?, cooldown_until = ?,
-                            last_error_category = ?, consecutive_failures = ?, updated_at = ?
+                            last_error_category = ?, consecutive_failures = ?, updated_at = ?,
+                            last_outcome = COALESCE(?, last_outcome),
+                            last_skip_reason = ?, last_incomplete_sources = ?
                         WHERE account_id = ?
                         """,
                         (
-                            to_iso(next_due_at) if next_due_at else None,
+                            next_due,
                             health,
                             paused_reason,
-                            to_iso(cooldown_until) if cooldown_until else None,
+                            cooldown,
                             error_category,
                             failures,
-                            to_iso(now),
+                            timestamp,
+                            outcome,
+                            skip_reason,
+                            incomplete_json,
                             account_id,
                         ),
                     )
@@ -468,7 +840,8 @@ class StateStore:
                     """
                     UPDATE accounts
                     SET health = ?, paused_reason = NULL, cooldown_until = NULL,
-                        last_error_category = NULL, updated_at = ?
+                        last_error_category = NULL, last_outcome = 'completed',
+                        last_skip_reason = NULL, updated_at = ?
                     WHERE account_id = ?
                     """,
                     (health, to_iso(now), account_id),

@@ -4,7 +4,7 @@ A self-hosted, Docker-based document fetcher for [Paperless-ngx](https://docs.pa
 
 Many insurers, banks, utilities and other service providers deliver documents to an online inbox instead of sending PDF attachments by email. This project periodically retrieves documents from such portals and delivers them to the Paperless-ngx consumption directory.
 
-**Status:** milestones 1–4 are implemented and tested: Docker-first tooling, strict configuration, the versioned adapter contract, the deterministic `fixture` reference adapter, persistent SQLite state, safe atomic delivery, crash recovery, scheduling and operational commands. No production portal adapter is included yet; provider selection is milestone 5. See the [implementation milestones](docs/specs/implementation.md).
+**Status:** milestones 1–4 are implemented and tested: Docker-first tooling, strict configuration, the versioned adapter contract, the deterministic `fixture` reference adapter, persistent SQLite state, safe atomic delivery, crash recovery, scheduling and operational commands. An opt-in `vrk` (Mein VRK) adapter is implemented against the adapter contract with synthetic browser tests and operator-controlled session enrollment; its live portal paths remain unverified until an authorized operator completes the checklist in [docs/adapters/vrk.md](docs/adapters/vrk.md). No other production portal adapter is included yet; provider selection is milestone 5. See the [implementation milestones](docs/specs/implementation.md).
 
 ## How it works
 
@@ -52,15 +52,16 @@ All setup, development, testing and operation go through the root-level `./paper
 
 ## Configuration
 
-All secrets are environment variables in `.env`; `config.yaml` contains only non-secret account settings and environment variable **names**. The configuration supports multiple accounts, a separate output subdirectory per account, configurable polling intervals and persistent state. For account-based routing, enable recursive consumption in Paperless-ngx and configure appropriate Paperless workflows using the source path. Keep staging files outside the watched directory.
+All secrets are environment variables in `.env`; `config.yaml` contains only non-secret account settings and environment variable **names**. The configuration supports multiple accounts, a separate output subdirectory per account, configurable polling intervals, optional per-adapter minimum intervals under top-level `adapters:`, and persistent state. A rolling minimum interval applies to live runs (`fetch`, `test-account` and `auth`); only explicit `fetch --account ID --force` may bypass the timing gate, never provider cooldown, pauses, MFA or locks. For account-based routing, enable recursive consumption in Paperless-ngx and configure appropriate Paperless workflows using the source path. Keep staging files outside the watched directory.
 
 See the [configuration specification](docs/specs/configuration.md), the [configuration example](config.example.yaml), the [environment example](.env.example) and the [operations specification](docs/specs/operations.md).
 
-### Reference fixture adapter
+### Bundled adapters
 
-The bundled `fixture` adapter performs no network requests and is deterministic. It demonstrates pagination, multiple accounts, authentication failures, expired sessions, rate limiting, malformed downloads, duplicate content and recovery scenarios using synthetic local data. It is intended for tests and demonstrations, not production portals.
+- **`fixture`**: deterministic, local reference adapter performing no network requests. It demonstrates pagination, multiple accounts, authentication failures, expired sessions, rate limiting, malformed downloads, duplicate content and recovery scenarios using synthetic data. See [fixture adapter documentation](docs/adapters/fixture.md).
+- **`vrk`**: opt-in Mein VRK adapter for existing personal PDFs from mailbox, contracts and claims, using the normal UI through an isolated Playwright Chromium context packaged in the container. It supports operator-controlled terminal enrollment (`auth --account ID`), private persisted session state, a rolling minimum interval (default 86,400 seconds), provider cooldown, and safe source deferral for unread/ambiguous mailbox rows. Live portal behavior has not been verified in this environment; see [VRK adapter documentation](docs/adapters/vrk.md), [config.vrk.example.yaml](config.vrk.example.yaml) and the live verification checklist before enabling it. All repository tests use synthetic local pages and never contact VRK.
 
-See the [fixture adapter documentation](docs/adapters/fixture.md) for its settings and secrets. Real adapters must be developed and tested separately against each provider's permitted access method.
+Real adapters must be developed and tested separately against each provider's permitted access method.
 
 ## Operations
 
@@ -73,8 +74,9 @@ Common commands:
 ./paperless-portal-fetcher status
 ./paperless-portal-fetcher logs
 ./paperless-portal-fetcher fetch --all
-./paperless-portal-fetcher fetch --account ID
+./paperless-portal-fetcher fetch --account ID [--force]
 ./paperless-portal-fetcher test-account --account ID
+./paperless-portal-fetcher auth --account ID
 ./paperless-portal-fetcher adapters list
 ./paperless-portal-fetcher retry --account ID --document LOCAL_ID --confirm-uncertain
 ./paperless-portal-fetcher backup DESTINATION
@@ -105,11 +107,13 @@ Filesystem-only delivery cannot share a transaction with Paperless and therefore
 
 ### Known limitations
 
-- Milestones 1–4 implement only the synthetic `fixture` adapter; no real provider is supported yet.
+- Milestones 1–4 implement the synthetic `fixture` adapter and the opt-in `vrk` adapter; VRK live portal paths and authentication/session persistence require explicit authorized live verification before enabling, and no other production provider is supported yet.
 - Exactly-once Paperless ingestion is impossible with a filesystem-only handoff. Recovery is conservative and surfaces uncertain deliveries.
 - Encrypted PDFs that cannot be validated without a password are blocked and reported, not decrypted or published.
 - Adapters that do not supply reliable revision identifiers cannot detect changed bytes under an unchanged remote ID without a future explicit recheck mode.
 - An uncertain retry requires the retained private staged bytes; if they are missing, the retry fails with a `staged_missing` diagnostic instead of re-downloading.
+- VRK synthetic fixtures cover the documented UI flow, but live selectors, durable identity, original-byte transport, read-state side effects and device-trust persistence must be confirmed by an authorized operator before enabling any source. Passkey login is not automated; unread/ambiguous mailbox rows and unverified sources are deferred or disabled and surfaced in status. VRK does not expose a verified provider revision identifier, so changed bytes under unchanged metadata are not detected without a future explicit recheck mode.
+- The VRK adapter depends on the packaged Playwright Chromium browser and its system libraries (`/ms-playwright`); no browser debugging port or privileged mode is used.
 
 ## Security and privacy
 
@@ -125,6 +129,7 @@ See the [operations specification](docs/specs/operations.md) for deployment and 
 - [Requirements and architecture](docs/specs/architecture.md)
 - [Adapter contract](docs/specs/adapters.md)
 - [Fixture adapter](docs/adapters/fixture.md)
+- [Mein VRK adapter](docs/adapters/vrk.md)
 - [Configuration and secret handling](docs/specs/configuration.md)
 - [State, deduplication and delivery](docs/specs/delivery.md)
 - [Operations, security and deployment](docs/specs/operations.md)

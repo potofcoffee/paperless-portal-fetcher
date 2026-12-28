@@ -6,11 +6,12 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
+import getpass
 import json
 import os
 import signal
 import sys
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from .adapters import build_default_registry
@@ -20,7 +21,7 @@ from .core.errors import FetcherError, InvalidConfiguration
 from .core.locking import is_lock_held
 from .core.logging import configure_logging, get_logger
 from .core.registry import AdapterRegistry
-from .core.runner import AccountRunSummary, Runner
+from .core.runner import AccountRunSummary, AuthEnrollmentSummary, Runner
 from .core.scheduler import Scheduler
 from .core.state import AccountRecord, StateStore
 
@@ -64,6 +65,17 @@ def _build_parser() -> argparse.ArgumentParser:
     fetch_group = fetch.add_mutually_exclusive_group(required=True)
     fetch_group.add_argument("--all", action="store_true", help="Fetch all enabled accounts.")
     fetch_group.add_argument("--account", help="Fetch one account ID.")
+    fetch.add_argument(
+        "--force",
+        action="store_true",
+        help="Bypass only the configured timing gate for one explicit --account run.",
+    )
+
+    auth = sub.add_parser(
+        "auth",
+        help="Perform explicit operator-controlled authentication enrollment.",
+    )
+    auth.add_argument("--account", required=True, help="Account ID to enroll.")
 
     test_account = sub.add_parser(
         "test-account", help="Authenticate and list documents without downloading."
@@ -87,6 +99,17 @@ def _build_parser() -> argparse.ArgumentParser:
     backup.add_argument("destination", type=Path, help="Destination backup file path.")
 
     return parser
+
+
+class TerminalEnrollmentInteraction:
+    """Interactive terminal enrollment input; secrets are never echoed or stored."""
+
+    async def request_secret(self, label: str) -> str:
+        return await asyncio.to_thread(getpass.getpass, f"{label} ")
+
+    async def confirm(self, label: str) -> bool:
+        answer = await asyncio.to_thread(input, f"{label} [y/N]: ")
+        return answer.strip().casefold() in {"y", "yes", "ja"}
 
 
 def _load_config(args: argparse.Namespace, registry: AdapterRegistry) -> AppConfig:
@@ -117,11 +140,15 @@ def _status_payload(
             "enabled": account.enabled,
             "output": account.output,
         }
+        minimum = account.adapter_minimum_interval_seconds
+        gate = store.get_gate(account.adapter, account.id)
         if record is None:
             base.update(
                 {
                     "health": "unknown",
                     "paused_reason": None,
+                    "last_outcome": None,
+                    "last_skip_reason": None,
                     "last_attempt_at": None,
                     "last_scan_at": None,
                     "next_due_at": None,
@@ -130,12 +157,32 @@ def _status_payload(
                     "consecutive_failures": 0,
                     "documents": {},
                     "failure_categories": [],
+                    "incomplete_sources": [],
                 }
             )
         else:
             base.update(_record_status(record))
             base["documents"] = store.document_counts(account.id)
             base["failure_categories"] = store.recent_failure_categories(account.id)
+        next_eligible: datetime | None = None
+        if gate is not None and gate.last_attempt_at is not None and minimum is not None:
+            next_eligible = gate.last_attempt_at + timedelta(seconds=minimum)
+        if (
+            gate is not None
+            and gate.provider_cooldown_until is not None
+            and (next_eligible is None or gate.provider_cooldown_until > next_eligible)
+        ):
+            next_eligible = gate.provider_cooldown_until
+        base.update(
+            {
+                "minimum_interval_seconds": minimum,
+                "scheduled_interval_seconds": account.scheduled_interval_seconds,
+                "next_eligible_at": _iso(next_eligible),
+                "last_success_at": _iso(gate.last_success_at) if gate else None,
+                "last_force_at": _iso(gate.last_force_at) if gate else None,
+                "provider_cooldown_until": _iso(gate.provider_cooldown_until) if gate else None,
+            }
+        )
         accounts_payload.append(base)
     return {
         "service": {"scheduler": "running" if scheduler_running else "stopped"},
@@ -147,12 +194,15 @@ def _record_status(record: AccountRecord) -> dict[str, object]:
     return {
         "health": record.health,
         "paused_reason": record.paused_reason,
+        "last_outcome": record.last_outcome,
+        "last_skip_reason": record.last_skip_reason,
         "last_attempt_at": _iso(record.last_attempt_at),
         "last_scan_at": _iso(record.last_scan_at),
         "next_due_at": _iso(record.next_due_at),
         "cooldown_until": _iso(record.cooldown_until),
         "last_error_category": record.last_error_category,
         "consecutive_failures": record.consecutive_failures,
+        "incomplete_sources": [dict(item) for item in record.last_incomplete_sources],
     }
 
 
@@ -165,7 +215,10 @@ async def _command_fetch(args: argparse.Namespace, config: AppConfig, store: Sta
         store=store,
         delivery=delivery,
     )
+    force = bool(getattr(args, "force", False))
     if getattr(args, "all", False):
+        if force:
+            raise InvalidConfiguration("--force is only supported with --account ID")
         account_ids = [account.id for account in config.enabled_accounts()]
     else:
         account_id = str(getattr(args, "account", ""))
@@ -177,7 +230,7 @@ async def _command_fetch(args: argparse.Namespace, config: AppConfig, store: Sta
         account_ids = [account.id]
     summaries: list[AccountRunSummary] = []
     for account_id in account_ids:
-        summaries.append(await runner.run_account(account_id, manual=True))
+        summaries.append(await runner.run_account(account_id, manual=True, force=force))
     payload = {
         "accounts": [summary.public_dict() for summary in summaries],
         "ok": all(summary.ok for summary in summaries),
@@ -198,6 +251,22 @@ async def _command_test_account(
         delivery=delivery,
     )
     summary = await runner.test_account(str(getattr(args, "account", "")))
+    _print_json(summary.public_dict())
+    return 0 if summary.ok else 1
+
+
+async def _command_auth(args: argparse.Namespace, config: AppConfig, store: StateStore) -> int:
+    registry = build_default_registry()
+    delivery = DeliveryManager(args.handoff)
+    runner = Runner(
+        config=config,
+        registry=registry,
+        store=store,
+        delivery=delivery,
+    )
+    summary: AuthEnrollmentSummary = await runner.enroll_account(
+        str(getattr(args, "account", "")), TerminalEnrollmentInteraction()
+    )
     _print_json(summary.public_dict())
     return 0 if summary.ok else 1
 
@@ -292,6 +361,8 @@ async def _dispatch(args: argparse.Namespace) -> int:
             return 0
         if command == "test-account":
             return await _command_test_account(args, config, store)
+        if command == "auth":
+            return await _command_auth(args, config, store)
         if command == "retry":
             return await _command_retry(args, config, store)
         raise InvalidConfiguration(f"unknown command {command!r}")

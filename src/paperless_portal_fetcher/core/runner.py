@@ -37,7 +37,14 @@ from .errors import (
 )
 from .locking import account_lock
 from .logging import SafeLogger, get_logger
-from .models import AdapterContext, AdapterDescriptor, PortalDocument, TimeoutPolicy
+from .models import (
+    AdapterContext,
+    AdapterDescriptor,
+    EnrollmentInteraction,
+    ListingIssue,
+    PortalDocument,
+    TimeoutPolicy,
+)
 from .pdf import validate_pdf
 from .registry import AdapterRegistry
 from .state import DocumentRecord, StateStore, to_iso
@@ -67,11 +74,15 @@ class AccountRunSummary:
     uncertain: int = 0
     error_category: str | None = None
     next_due_at: datetime | None = None
+    skip_reason: str | None = None
+    next_eligible_at: datetime | None = None
+    incomplete_sources: tuple[dict[str, object], ...] = ()
 
     def public_dict(self) -> dict[str, object]:
         return {
             "account_id": self.account_id,
             "status": self.status,
+            "outcome": self.status,
             "ok": self.ok,
             "health": self.health,
             "listed": self.listed,
@@ -85,6 +96,9 @@ class AccountRunSummary:
             "uncertain": self.uncertain,
             "error_category": self.error_category,
             "next_due_at": to_iso(self.next_due_at) if self.next_due_at else None,
+            "skip_reason": self.skip_reason,
+            "next_eligible_at": to_iso(self.next_eligible_at) if self.next_eligible_at else None,
+            "incomplete_sources": [dict(item) for item in self.incomplete_sources],
         }
 
 
@@ -95,14 +109,42 @@ class TestAccountSummary:
     ok: bool
     listed: int = 0
     error_category: str | None = None
+    skip_reason: str | None = None
+    next_eligible_at: datetime | None = None
+    incomplete_sources: tuple[dict[str, object], ...] = ()
 
     def public_dict(self) -> dict[str, object]:
         return {
             "account_id": self.account_id,
             "status": self.status,
+            "outcome": self.status,
             "ok": self.ok,
             "listed": self.listed,
             "error_category": self.error_category,
+            "skip_reason": self.skip_reason,
+            "next_eligible_at": to_iso(self.next_eligible_at) if self.next_eligible_at else None,
+            "incomplete_sources": [dict(item) for item in self.incomplete_sources],
+        }
+
+
+@dataclass(frozen=True)
+class AuthEnrollmentSummary:
+    account_id: str
+    status: str
+    ok: bool
+    error_category: str | None = None
+    skip_reason: str | None = None
+    next_eligible_at: datetime | None = None
+
+    def public_dict(self) -> dict[str, object]:
+        return {
+            "account_id": self.account_id,
+            "status": self.status,
+            "outcome": self.status,
+            "ok": self.ok,
+            "error_category": self.error_category,
+            "skip_reason": self.skip_reason,
+            "next_eligible_at": to_iso(self.next_eligible_at) if self.next_eligible_at else None,
         }
 
 
@@ -120,8 +162,8 @@ class RetryDocumentSummary:
             "account_id": self.account_id,
             "local_id": self.local_id,
             "status": self.status,
-            "ok": self.ok,
             "outcome": self.outcome,
+            "ok": self.ok,
             "error_category": self.error_category,
         }
 
@@ -455,8 +497,37 @@ class Runner:
             else:
                 counts.reconciled += 1
 
+    @staticmethod
+    def _safe_source_label(value: str, fallback: str) -> str:
+        cleaned = "".join(char for char in value.lower() if char.isalnum() or char in "_-")[:64]
+        return cleaned or fallback
+
+    def _sanitize_listing_issues(
+        self, issues: tuple[ListingIssue, ...]
+    ) -> tuple[dict[str, object], ...]:
+        sanitized: list[dict[str, object]] = []
+        for issue in issues:
+            source = self._safe_source_label(str(issue.source), "unknown")
+            reason = self._safe_source_label(str(issue.reason), "incomplete")
+            count = int(issue.count) if isinstance(issue.count, int) and issue.count > 0 else 1
+            sanitized.append({"source": source, "reason": reason, "count": count})
+        return tuple(sanitized)
+
+    @staticmethod
+    def _required_interval(account: AccountConfig, *, manual: bool) -> int | None:
+        minimum = account.adapter_minimum_interval_seconds
+        if minimum is None:
+            return None
+        if manual:
+            return minimum
+        return account.scheduled_interval_seconds
+
     async def _run_account_async(
-        self, account: AccountConfig, now_start: datetime
+        self,
+        account: AccountConfig,
+        now_start: datetime,
+        *,
+        force: bool = False,
     ) -> AccountRunSummary:
         original = self.store.get_account(account.id)
         existing_pause = original.paused_reason if original is not None else None
@@ -466,13 +537,15 @@ class Runner:
         paused_reason: str | None = None
         cooldown_until: datetime | None = None
         health = "unknown"
-        status = "error"
+        outcome = "failed"
         listing_succeeded = False
+        incomplete_sources: tuple[dict[str, object], ...] = ()
 
         self.store.mark_account_attempt(account.id, now_start)
         self.logger.bind(account_id=account.id, adapter_id=account.adapter).info(
             "account_run_started",
             operation="scan",
+            forced=force,
         )
 
         try:
@@ -495,6 +568,7 @@ class Runner:
                 adapter = self.registry.create(account.adapter, context)
                 documents = await self._authenticate_and_list(account, adapter)
                 listing_succeeded = True
+                incomplete_sources = self._sanitize_listing_issues(adapter.listing_issues())
                 counts.listed = len(documents)
                 for document in documents:
                     await self._process_document_async(
@@ -524,22 +598,24 @@ class Runner:
             paused_reason = existing_pause
             if isinstance(account_error, ReauthenticationRequired):
                 health = "reauth_required"
-                status = "paused"
+                outcome = "blocked"
                 paused_reason = "reauthentication_required"
             elif isinstance(account_error, AuthenticationFailed):
                 health = "authentication_failed"
-                status = "error"
+                outcome = "failed"
             elif isinstance(account_error, RateLimited):
                 health = "cooldown"
-                status = "error"
+                outcome = "failed"
                 cooldown_until = self._cooldown_until(account_error.retry_after_seconds, now_end)
             elif isinstance(account_error, (ProviderChanged, TransientProviderError)):
                 health = "degraded"
-                status = "error"
+                outcome = "failed"
             else:
                 health = "error"
-                status = "error"
+                outcome = "failed"
             account_error_category = account_error.category
+            if cooldown_until is not None:
+                self.store.set_gate_cooldown(account.adapter, account.id, cooldown_until, now_end)
         else:
             has_doc_failure = any(
                 value > 0
@@ -548,20 +624,22 @@ class Runner:
                     counts.blocked,
                     counts.uncertain,
                 )
-            )
+            ) or bool(incomplete_sources)
             health = "degraded" if has_doc_failure else "healthy"
-            status = "partial" if has_doc_failure else "ok"
+            outcome = "partial" if has_doc_failure else "completed"
             paused_reason = None
 
         scan_completed = account_error is None and listing_succeeded
-        paused_for_due = status == "paused"
         next_due_at: datetime | None
-        if paused_for_due:
+        if outcome == "blocked":
             next_due_at = None
         else:
-            next_due_at = now_end + timedelta(seconds=account.interval_seconds)
+            next_due_at = now_start + timedelta(seconds=account.scheduled_interval_seconds)
             if cooldown_until is not None and cooldown_until > next_due_at:
                 next_due_at = cooldown_until
+
+        if outcome == "completed":
+            self.store.mark_gate_success(account.adapter, account.id, now_end)
 
         self.store.record_account_run(
             account.id,
@@ -572,11 +650,14 @@ class Runner:
             error_category=account_error_category,
             cooldown_until=cooldown_until,
             paused_reason=paused_reason,
+            outcome=outcome,
+            skip_reason=None,
+            incomplete_sources=incomplete_sources if outcome == "partial" else (),
         )
-        ok = status == "ok"
+        ok = outcome == "completed"
         summary = AccountRunSummary(
             account_id=account.id,
-            status=status,
+            status=outcome,
             ok=ok,
             health=health,
             listed=counts.listed,
@@ -590,12 +671,16 @@ class Runner:
             uncertain=counts.uncertain,
             error_category=account_error_category,
             next_due_at=next_due_at,
+            skip_reason=None,
+            next_eligible_at=None,
+            incomplete_sources=incomplete_sources if outcome == "partial" else (),
         )
         self.logger.bind(account_id=account.id, adapter_id=account.adapter).info(
             "account_run_completed",
             operation="scan",
-            status=status,
+            status=outcome,
             health=health,
+            elapsed_seconds=round((now_end - now_start).total_seconds(), 3),
             listed=counts.listed,
             handed_off=counts.handed_off,
             reconciled=counts.reconciled,
@@ -605,6 +690,7 @@ class Runner:
             failed=counts.failed,
             blocked=counts.blocked,
             uncertain=counts.uncertain,
+            incomplete_sources=len(incomplete_sources),
             error_category=account_error_category,
         )
         return summary
@@ -899,62 +985,125 @@ class Runner:
                 return
         return
 
-    async def run_account(self, account_id: str, *, manual: bool = False) -> AccountRunSummary:
+    async def run_account(
+        self, account_id: str, *, manual: bool = False, force: bool = False
+    ) -> AccountRunSummary:
         account = self.config.account(account_id)
         if account is None:
             raise InvalidConfiguration(f"unknown account {account_id!r}")
         if not account.enabled:
             raise InvalidConfiguration(f"account {account_id!r} is disabled")
+        if force and not manual:
+            raise InvalidConfiguration("force is only allowed for an explicit manual account fetch")
         try:
             with account_lock(self.store.locks_dir, account.id):
                 record, _created = self.store.ensure_account_identity(
                     account.id, account.adapter, account.output, now=self._now()
                 )
                 now = self._now()
-                if record.paused_reason is not None and not manual:
-                    self.logger.bind(account_id=account.id).info(
+                if record.paused_reason is not None and (force or not manual):
+                    skip_reason = record.paused_reason or "paused"
+                    self.store.record_account_skip(
+                        account.id,
+                        now=now,
+                        outcome="blocked",
+                        skip_reason=skip_reason,
+                        next_due_at=None,
+                    )
+                    self.logger.bind(account_id=account.id, adapter_id=account.adapter).info(
                         "account_run_skipped",
                         operation="scan",
-                        status="paused",
-                        error_category=record.paused_reason,
+                        status="blocked",
+                        skip_reason=skip_reason,
+                        next_eligible_at=None,
                     )
                     return AccountRunSummary(
                         account_id=account.id,
-                        status="paused",
+                        status="blocked",
                         ok=False,
                         health=record.health,
                         error_category=record.last_error_category,
                         next_due_at=record.next_due_at,
+                        skip_reason=skip_reason,
                     )
-                if record.cooldown_until is not None and now < record.cooldown_until:
-                    self.logger.bind(account_id=account.id).info(
-                        "account_run_skipped",
+                required_interval = self._required_interval(account, manual=manual)
+                try:
+                    decision = self.store.reserve_run_slot(
+                        account.adapter,
+                        account.id,
+                        required_interval_seconds=required_interval,
+                        now=now,
+                        force=force,
+                    )
+                except StateError as exc:
+                    self.logger.bind(account_id=account.id, adapter_id=account.adapter).error(
+                        "account_run_failed",
                         operation="scan",
-                        status="cooldown",
-                        error_category="rate_limited",
+                        status="failed",
+                        error_category=exc.category,
                     )
                     return AccountRunSummary(
                         account_id=account.id,
-                        status="cooldown",
+                        status="failed",
+                        ok=False,
+                        health="error",
+                        error_category=exc.category,
+                        next_due_at=record.next_due_at,
+                    )
+                if not decision.allowed:
+                    skip_reason = decision.reason or "minimum_interval"
+                    next_eligible = decision.next_eligible_at
+                    self.store.record_account_skip(
+                        account.id,
+                        now=now,
+                        outcome="skipped",
+                        skip_reason=skip_reason,
+                        next_due_at=next_eligible,
+                    )
+                    self.logger.bind(account_id=account.id, adapter_id=account.adapter).info(
+                        "account_run_skipped",
+                        operation="scan",
+                        status="skipped",
+                        skip_reason=skip_reason,
+                        next_eligible_at=to_iso(next_eligible) if next_eligible else None,
+                    )
+                    return AccountRunSummary(
+                        account_id=account.id,
+                        status="skipped",
                         ok=False,
                         health=record.health,
                         error_category=record.last_error_category,
-                        next_due_at=record.cooldown_until,
+                        next_due_at=next_eligible,
+                        skip_reason=skip_reason,
+                        next_eligible_at=next_eligible,
                     )
-                return await self._run_account_async(account, now)
+                if force:
+                    self.logger.bind(account_id=account.id, adapter_id=account.adapter).warning(
+                        "timing_gate_forced",
+                        operation="scan",
+                        status="forced",
+                        skip_reason=None,
+                    )
+                return await self._run_account_async(account, now, force=force)
         except AccountLocked:
-            self.logger.bind(account_id=account.id).info(
+            now = self._now()
+            self.logger.bind(account_id=account.id, adapter_id=account.adapter).info(
                 "account_run_skipped",
                 operation="scan",
-                status="locked",
-                error_category="account_locked",
+                status="skipped",
+                skip_reason="account_locked",
+                next_eligible_at=to_iso(now),
             )
+            locked_record = self.store.get_account(account.id)
             return AccountRunSummary(
                 account_id=account.id,
-                status="locked",
+                status="skipped",
                 ok=False,
-                health="unknown",
+                health=locked_record.health if locked_record is not None else "unknown",
                 error_category="account_locked",
+                next_due_at=now,
+                skip_reason="account_locked",
+                next_eligible_at=now,
             )
         except StateConflict as exc:
             existing = self.store.get_account(account.id)
@@ -968,19 +1117,34 @@ class Runner:
                     error_category=exc.category,
                     cooldown_until=None,
                     paused_reason=existing.paused_reason,
+                    outcome="failed",
                 )
             self.logger.bind(account_id=account.id, adapter_id=account.adapter).error(
                 "account_run_failed",
                 operation="scan",
-                status="error",
+                status="failed",
                 error_category=exc.category,
             )
             return AccountRunSummary(
                 account_id=account.id,
-                status="error",
+                status="failed",
                 ok=False,
                 health="error",
                 error_category="state_conflict",
+            )
+        except StateError as exc:
+            self.logger.bind(account_id=account.id, adapter_id=account.adapter).error(
+                "account_run_failed",
+                operation="scan",
+                status="failed",
+                error_category=exc.category,
+            )
+            return AccountRunSummary(
+                account_id=account.id,
+                status="failed",
+                ok=False,
+                health="error",
+                error_category=exc.category,
             )
 
     async def test_account(self, account_id: str) -> TestAccountSummary:
@@ -995,38 +1159,75 @@ class Runner:
                     account.id, account.adapter, account.output, now=self._now()
                 )
                 now = self._now()
-                if record.cooldown_until is not None and now < record.cooldown_until:
+                required_interval = account.adapter_minimum_interval_seconds
+                try:
+                    decision = self.store.reserve_run_slot(
+                        account.adapter,
+                        account.id,
+                        required_interval_seconds=required_interval,
+                        now=now,
+                        force=False,
+                    )
+                except StateError as exc:
                     return TestAccountSummary(
                         account_id=account.id,
-                        status="cooldown",
+                        status="failed",
                         ok=False,
-                        error_category="rate_limited",
+                        error_category=exc.category,
+                    )
+                if not decision.allowed:
+                    skip_reason = decision.reason or "minimum_interval"
+                    next_eligible = decision.next_eligible_at
+                    self.logger.bind(account_id=account.id, adapter_id=account.adapter).info(
+                        "account_test_skipped",
+                        operation="test_account",
+                        status="skipped",
+                        skip_reason=skip_reason,
+                        next_eligible_at=to_iso(next_eligible) if next_eligible else None,
+                    )
+                    return TestAccountSummary(
+                        account_id=account.id,
+                        status="skipped",
+                        ok=False,
+                        error_category=record.last_error_category
+                        if skip_reason == "provider_cooldown"
+                        else None,
+                        skip_reason=skip_reason,
+                        next_eligible_at=next_eligible,
                     )
                 self.store.mark_account_attempt(account.id, now)
                 adapter: BaseAdapter | None = None
+                incomplete_sources: tuple[dict[str, object], ...] = ()
                 try:
                     context, _descriptor = self._build_context(account, account.adapter)
                     adapter = self.registry.create(account.adapter, context)
                     documents = await self._authenticate_and_list(account, adapter)
+                    incomplete_sources = self._sanitize_listing_issues(adapter.listing_issues())
                     self.store.record_test_success(account.id, self._now())
                     summary = TestAccountSummary(
                         account_id=account.id,
-                        status="ok",
-                        ok=True,
+                        status="partial" if incomplete_sources else "completed",
+                        ok=not incomplete_sources,
                         listed=len(documents),
+                        incomplete_sources=incomplete_sources,
                     )
                 except FetcherError as exc:
                     health = "error"
                     paused_reason: str | None = record.paused_reason
                     cooldown_until: datetime | None = None
+                    status = "failed"
                     if isinstance(exc, ReauthenticationRequired):
                         health = "reauth_required"
                         paused_reason = "reauthentication_required"
+                        status = "blocked"
                     elif isinstance(exc, AuthenticationFailed):
                         health = "authentication_failed"
                     elif isinstance(exc, RateLimited):
                         health = "cooldown"
                         cooldown_until = self._cooldown_until(exc.retry_after_seconds, self._now())
+                        self.store.set_gate_cooldown(
+                            account.adapter, account.id, cooldown_until, self._now()
+                        )
                     elif isinstance(exc, (ProviderChanged, TransientProviderError)):
                         health = "degraded"
                     self.store.record_test_failure(
@@ -1039,7 +1240,7 @@ class Runner:
                     )
                     summary = TestAccountSummary(
                         account_id=account.id,
-                        status="error",
+                        status=status,
                         ok=False,
                         error_category=exc.category,
                     )
@@ -1053,7 +1254,7 @@ class Runner:
                     )
                     summary = TestAccountSummary(
                         account_id=account.id,
-                        status="error",
+                        status="failed",
                         ok=False,
                         error_category="internal_error",
                     )
@@ -1072,15 +1273,170 @@ class Runner:
                     operation="test_account",
                     status=summary.status,
                     listed=summary.listed,
+                    incomplete_sources=len(incomplete_sources),
                     error_category=summary.error_category,
                 )
                 return summary
         except AccountLocked:
+            now = self._now()
             return TestAccountSummary(
                 account_id=account.id,
-                status="locked",
+                status="skipped",
                 ok=False,
                 error_category="account_locked",
+                skip_reason="account_locked",
+                next_eligible_at=now,
+            )
+        except StateError as exc:
+            return TestAccountSummary(
+                account_id=account.id,
+                status="failed",
+                ok=False,
+                error_category=exc.category,
+            )
+
+    async def enroll_account(
+        self, account_id: str, interaction: EnrollmentInteraction
+    ) -> AuthEnrollmentSummary:
+        account = self.config.account(account_id)
+        if account is None:
+            raise InvalidConfiguration(f"unknown account {account_id!r}")
+        if not account.enabled:
+            raise InvalidConfiguration(f"account {account_id!r} is disabled")
+        descriptor = self.registry.descriptor(account.adapter)
+        if not descriptor.supports_interactive_enrollment:
+            raise InvalidConfiguration(
+                f"adapter {account.adapter!r} does not support interactive enrollment"
+            )
+        try:
+            with account_lock(self.store.locks_dir, account.id):
+                record, _created = self.store.ensure_account_identity(
+                    account.id, account.adapter, account.output, now=self._now()
+                )
+                now = self._now()
+                try:
+                    decision = self.store.check_gate(
+                        account.adapter,
+                        account.id,
+                        required_interval_seconds=account.adapter_minimum_interval_seconds,
+                        now=now,
+                    )
+                except StateError as exc:
+                    return AuthEnrollmentSummary(
+                        account_id=account.id,
+                        status="failed",
+                        ok=False,
+                        error_category=exc.category,
+                    )
+                if not decision.allowed:
+                    skip_reason = decision.reason or "minimum_interval"
+                    next_eligible = decision.next_eligible_at
+                    self.logger.bind(account_id=account.id, adapter_id=account.adapter).info(
+                        "account_auth_skipped",
+                        operation="auth",
+                        status="skipped",
+                        skip_reason=skip_reason,
+                        next_eligible_at=to_iso(next_eligible) if next_eligible else None,
+                    )
+                    return AuthEnrollmentSummary(
+                        account_id=account.id,
+                        status="skipped",
+                        ok=False,
+                        skip_reason=skip_reason,
+                        next_eligible_at=next_eligible,
+                    )
+                adapter: BaseAdapter | None = None
+                summary: AuthEnrollmentSummary
+                try:
+                    context, _descriptor = self._build_context(account, account.adapter)
+                    adapter = self.registry.create(account.adapter, context)
+                    await adapter.enroll_interactive(interaction)
+                    self.store.record_test_success(account.id, self._now())
+                    summary = AuthEnrollmentSummary(
+                        account_id=account.id,
+                        status="completed",
+                        ok=True,
+                    )
+                except FetcherError as exc:
+                    health = "error"
+                    paused_reason: str | None = record.paused_reason
+                    cooldown_until: datetime | None = None
+                    status = "failed"
+                    if isinstance(exc, ReauthenticationRequired):
+                        health = "reauth_required"
+                        paused_reason = "reauthentication_required"
+                        status = "blocked"
+                    elif isinstance(exc, AuthenticationFailed):
+                        health = "authentication_failed"
+                    elif isinstance(exc, RateLimited):
+                        health = "cooldown"
+                        cooldown_until = self._cooldown_until(exc.retry_after_seconds, self._now())
+                        self.store.set_gate_cooldown(
+                            account.adapter, account.id, cooldown_until, self._now()
+                        )
+                    elif isinstance(exc, (ProviderChanged, TransientProviderError)):
+                        health = "degraded"
+                    self.store.record_test_failure(
+                        account.id,
+                        now=self._now(),
+                        health=health,
+                        error_category=exc.category,
+                        paused_reason=paused_reason,
+                        cooldown_until=cooldown_until,
+                    )
+                    summary = AuthEnrollmentSummary(
+                        account_id=account.id,
+                        status=status,
+                        ok=False,
+                        error_category=exc.category,
+                    )
+                except Exception:
+                    self.store.record_test_failure(
+                        account.id,
+                        now=self._now(),
+                        health="error",
+                        error_category="internal_error",
+                        paused_reason=record.paused_reason,
+                    )
+                    summary = AuthEnrollmentSummary(
+                        account_id=account.id,
+                        status="failed",
+                        ok=False,
+                        error_category="internal_error",
+                    )
+                finally:
+                    if adapter is not None:
+                        try:
+                            await adapter.close()
+                        except Exception:
+                            self.logger.bind(account_id=account.id).warning(
+                                "adapter_close_failed",
+                                operation="auth",
+                                error_category="internal_error",
+                            )
+                self.logger.bind(account_id=account.id, adapter_id=account.adapter).info(
+                    "account_auth_completed",
+                    operation="auth",
+                    status=summary.status,
+                    error_category=summary.error_category,
+                )
+                return summary
+        except AccountLocked:
+            now = self._now()
+            return AuthEnrollmentSummary(
+                account_id=account.id,
+                status="skipped",
+                ok=False,
+                error_category="account_locked",
+                skip_reason="account_locked",
+                next_eligible_at=now,
+            )
+        except StateError as exc:
+            return AuthEnrollmentSummary(
+                account_id=account.id,
+                status="failed",
+                ok=False,
+                error_category=exc.category,
             )
 
     async def retry_document(

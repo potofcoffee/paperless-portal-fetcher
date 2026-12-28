@@ -64,6 +64,7 @@ def _validate_node(schema: Mapping[str, Any], value: object, path: str) -> objec
         "items",
         "minItems",
         "maxItems",
+        "uniqueItems",
         "minLength",
         "maxLength",
         "pattern",
@@ -135,6 +136,12 @@ def _validate_node(schema: Mapping[str, Any], value: object, path: str) -> objec
         max_items = schema.get("maxItems")
         if isinstance(max_items, int) and len(value) > max_items:
             raise SettingsValidationError(f"{path}: array has too many items")
+        if schema.get("uniqueItems") is True:
+            seen: list[object] = []
+            for item in value:
+                if any(type(item) is type(existing) and item == existing for existing in seen):
+                    raise SettingsValidationError(f"{path}: array items must be unique")
+                seen.append(item)
         item_schema = schema.get("items")
         if item_schema is not None:
             if not isinstance(item_schema, Mapping):

@@ -101,8 +101,11 @@ Deployment commands:
   healthcheck               Internal container liveness check
   logs [docker logs args]   Show sanitized service logs
   fetch --all               Run a one-shot scan for every enabled account
-  fetch --account ID        Run a one-shot scan for one enabled account
+  fetch --account ID [--force]
+                            Run a one-shot scan for one account (force bypasses only
+                            the configured timing gate)
   test-account --account ID Test authentication and listing without downloading
+  auth --account ID         Explicit operator-controlled authentication enrollment
   adapters list             List registered adapters and authentication notes
   retry --account ID --document LOCAL_ID --confirm-uncertain
                             Retry an uncertain delivery record after acknowledgement
@@ -200,13 +203,15 @@ cmd_logs() {
 cmd_fetch() {
   local saw_all=0
   local saw_account=0
+  local saw_force=0
   local arg
   for arg in "$@"; do
     case "$arg" in
       --all) saw_all=1 ;;
       --account) saw_account=1 ;;
+      --force) saw_force=1 ;;
       -h|--help)
-        printf 'Usage: ./paperless-portal-fetcher fetch --all | --account ID\n'
+        printf 'Usage: ./paperless-portal-fetcher fetch --all | --account ID [--force]\n'
         return 0
         ;;
     esac
@@ -217,6 +222,9 @@ cmd_fetch() {
   if [[ "$saw_all" -eq 1 && "$saw_account" -eq 1 ]]; then
     die "fetch accepts either --all or --account ID, not both"
   fi
+  if [[ "$saw_force" -eq 1 && "$saw_account" -eq 0 ]]; then
+    die "fetch --force is only supported with --account ID"
+  fi
   run_fetcher fetch "$@"
 }
 
@@ -225,6 +233,16 @@ cmd_test_account() {
     die "test-account requires --account ID"
   fi
   run_fetcher test-account "$@"
+}
+
+cmd_auth() {
+  if [[ $# -lt 2 || "$1" != "--account" ]]; then
+    die "auth requires --account ID"
+  fi
+  if [[ ! -t 0 || ! -t 1 ]]; then
+    die "auth requires an interactive terminal; run it locally, not from CI"
+  fi
+  run_fetcher auth "$@"
 }
 
 cmd_adapters() {
@@ -416,7 +434,7 @@ EOF
     "${smoke_compose[@]}" run --rm --no-deps fetcher "$@"
   }
 
-  log "Smoke: non-root runtime identity"
+  log "Smoke: non-root runtime identity and browser sandbox"
   local runtime_uid
   runtime_uid="$(docker run --rm --read-only --cap-drop ALL \
     --security-opt no-new-privileges:true --entrypoint /usr/bin/id \
@@ -424,6 +442,16 @@ EOF
   if [[ "$runtime_uid" == "0" || -z "$runtime_uid" ]]; then
     die "smoke production container must not run as root"
   fi
+  docker run --rm --read-only --tmpfs /tmp:size=256m,mode=1777 \
+    --cap-drop ALL --security-opt no-new-privileges:true \
+    --entrypoint /opt/venv/bin/python "$PROD_IMAGE" -c \
+    'from playwright.sync_api import sync_playwright
+with sync_playwright() as p:
+    browser = p.chromium.launch(headless=True)
+    page = browser.new_page()
+    page.set_content("<h1>smoke</h1>")
+    assert page.locator("h1").inner_text() == "smoke"
+    browser.close()' >/dev/null
 
   log "Smoke: validate"
   run validate >/dev/null
@@ -450,7 +478,13 @@ EOF
     die "smoke expected scheduler status to be stopped before service start"
   fi
   docker run --rm --read-only --cap-drop ALL --security-opt no-new-privileges:true \
-    "$PROD_IMAGE" adapters list >/dev/null
+    "$PROD_IMAGE" adapters list >"$tmp/adapters.txt"
+  if ! grep -q '"adapter_id": "vrk"' "$tmp/adapters.txt"; then
+    die "smoke adapter listing did not include vrk"
+  fi
+  if ! grep -q '"minimum_interval_seconds": 86400' "$tmp/adapters.txt"; then
+    die "smoke adapter listing did not include the VRK timing default"
+  fi
   log "Smoke: test-account and backup"
   run test-account --account smoke-a >/dev/null
   count="$(find "$tmp/handoff/consume" -type f | wc -l | tr -d ' ')"
@@ -519,6 +553,7 @@ main() {
     logs) cmd_logs "$@" ;;
     fetch) cmd_fetch "$@" ;;
     test-account) cmd_test_account "$@" ;;
+    auth) cmd_auth "$@" ;;
     adapters) cmd_adapters "$@" ;;
     retry) cmd_retry "$@" ;;
     backup) cmd_backup "$@" ;;

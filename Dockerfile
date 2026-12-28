@@ -12,8 +12,14 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 WORKDIR /app
 
 FROM base AS dependencies
-COPY pyproject.toml uv.lock ./
-RUN uv sync --frozen --no-dev --no-install-project
+ENV PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
+COPY pyproject.toml uv.lock README.md LICENSE ./
+RUN uv sync --frozen --no-dev --no-install-project \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends libatomic1 \
+    && /opt/venv/bin/playwright install --with-deps chromium \
+    && chmod -R a+rX /ms-playwright \
+    && rm -rf /var/lib/apt/lists/*
 
 FROM dependencies AS development
 RUN uv sync --frozen --group dev --no-install-project
@@ -21,9 +27,7 @@ ENV PATH="/opt/venv/bin:${PATH}"
 WORKDIR /workspace
 CMD ["python", "--version"]
 
-FROM base AS runtime
-COPY pyproject.toml uv.lock README.md LICENSE ./
-RUN uv sync --frozen --no-dev --no-install-project
+FROM dependencies AS runtime
 COPY src ./src
 RUN uv sync --frozen --no-dev
 

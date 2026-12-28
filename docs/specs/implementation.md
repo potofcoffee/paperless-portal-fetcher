@@ -1,6 +1,6 @@
 # Implementation milestones and acceptance criteria
 
-Status: milestones 1–4 are implemented and verified through the central script. Milestone 5 remains pending selection of a real provider with the maintainer.
+Status: milestones 1–4 are implemented and verified through the central script. The opt-in Mein VRK adapter from issue #1 is implemented with synthetic browser tests and operator enrollment; authorized live verification of its portal paths remains outstanding. Milestone 5 remains pending explicit provider selection/live verification with the maintainer.
 
 ## Milestone 1: repository and Docker foundation
 

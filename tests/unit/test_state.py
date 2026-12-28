@@ -39,13 +39,14 @@ def test_schema_migration_creates_versioned_tables(tmp_path: Path) -> None:
     store = StateStore(tmp_path / "data")
     try:
         assert store._current_version() == SCHEMA_VERSION
-        rows = store._rows("SELECT version FROM schema_migrations")
-        assert [row["version"] for row in rows] == [SCHEMA_VERSION]
+        rows = store._rows("SELECT version FROM schema_migrations ORDER BY version")
+        assert [row["version"] for row in rows] == list(range(1, SCHEMA_VERSION + 1))
+        assert store.get_gate("fixture", "missing") is None
         tables = {
             row["name"]
             for row in store._rows("SELECT name FROM sqlite_master WHERE type = 'table'")
         }
-        assert {"accounts", "documents", "schema_migrations"} <= tables
+        assert {"accounts", "documents", "run_gates", "schema_migrations"} <= tables
     finally:
         store.close()
 
@@ -310,5 +311,75 @@ def test_backup_is_consistent_private_and_never_overwrites(tmp_path: Path) -> No
             backup_conn.close()
         with pytest.raises(StateError, match="does not exist"):
             store.backup(tmp_path / "missing" / "state.sqlite3")
+    finally:
+        store.close()
+
+
+def test_migration_v1_to_v2_preserves_account_timing_and_backs_up(tmp_path: Path) -> None:
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    db_path = data_dir / "state.sqlite3"
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute(
+            "CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)"
+        )
+        conn.execute("INSERT INTO schema_migrations(version, applied_at) VALUES (1, 'v1')")
+        conn.execute(
+            """
+            CREATE TABLE accounts (
+                account_id TEXT PRIMARY KEY,
+                adapter_id TEXT NOT NULL,
+                output TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                last_attempt_at TEXT,
+                last_scan_at TEXT,
+                next_due_at TEXT,
+                health TEXT NOT NULL DEFAULT 'unknown',
+                paused_reason TEXT,
+                cooldown_until TEXT,
+                last_error_category TEXT,
+                consecutive_failures INTEGER NOT NULL DEFAULT 0
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE documents (
+                local_id TEXT PRIMARY KEY
+            )
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO accounts(
+                account_id, adapter_id, output, created_at, updated_at,
+                last_attempt_at, last_scan_at, cooldown_until, health
+            ) VALUES (
+                'account-a', 'vrk', 'out/a', '2026-01-01T00:00:00+00:00',
+                '2026-01-01T00:00:00+00:00', '2026-01-01T12:00:00+00:00',
+                '2026-01-01T12:01:00+00:00', '2026-01-01T13:00:00+00:00', 'healthy'
+            )
+            """
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    store = StateStore(data_dir)
+    try:
+        assert store._current_version() == SCHEMA_VERSION
+        backups = list((data_dir / "backups").glob("pre-migration-v1-*.sqlite3"))
+        assert len(backups) == 1
+        record = store.get_account("account-a")
+        assert record is not None
+        assert record.output == "out/a"
+        assert record.last_outcome is None
+        gate = store.get_gate("vrk", "account-a")
+        assert gate is not None
+        assert gate.last_attempt_at == datetime(2026, 1, 1, 12, 0, tzinfo=UTC)
+        assert gate.last_success_at == datetime(2026, 1, 1, 12, 1, tzinfo=UTC)
+        assert gate.provider_cooldown_until == datetime(2026, 1, 1, 13, 0, tzinfo=UTC)
     finally:
         store.close()

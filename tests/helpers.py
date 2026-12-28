@@ -27,7 +27,8 @@ class MutableClock:
         return self.current
 
     def advance(self, seconds: float) -> None:
-        self.current = self.current + timedelta(seconds=seconds)
+        utc_now = self.current.astimezone(UTC) + timedelta(seconds=seconds)
+        self.current = utc_now.astimezone(self.current.tzinfo)
 
 
 @dataclass
@@ -91,10 +92,13 @@ class Harness:
 def config_yaml(
     accounts: list[dict[str, object]],
     defaults: dict[str, object] | None = None,
+    adapters: dict[str, object] | None = None,
 ) -> str:
     payload: dict[str, object] = {"version": 1}
     if defaults is not None:
         payload["defaults"] = defaults
+    if adapters is not None:
+        payload["adapters"] = adapters
     payload["accounts"] = accounts
     return yaml.safe_dump(payload, sort_keys=False)
 

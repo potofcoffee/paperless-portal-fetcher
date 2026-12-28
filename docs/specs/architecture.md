@@ -89,10 +89,10 @@ The proposed tooling is Python 3.12 or newer, uv with a lockfile, Ruff, mypy in 
 
 ## Runtime rules
 
-Run enabled accounts at startup and then after their configured intervals; avoid unbounded catch-up runs following downtime. Initial defaults: six-hour polling, serial processing, bounded request timeouts and exponential backoff with jitter for transient failures. An authentication challenge pauses that account until operator intervention; other accounts continue. A manual run honors the same locks, limits and state.
+Run enabled accounts at startup and then after their configured intervals; avoid unbounded catch-up runs following downtime. Initial defaults: six-hour polling, serial processing, bounded request timeouts and exponential backoff with jitter for transient failures. Adapters may declare/configure a rolling `minimum_interval_seconds`; scheduled cadence is the longer of the account interval and adapter minimum, and a persistent UTC reservation under the account lock applies to live manual, test-account and enrollment operations. Only explicit `fetch --account ID --force` bypasses timing, never provider cooldown, locks, auth pauses or MFA. An authentication challenge pauses that account until operator intervention; other accounts continue. A manual run honors the same locks, limits and state.
 
 Enumerate the complete supported inbox, including pagination, on the initial scan; do not silently select only unread documents. Changed provider layouts or incomplete listings surface failures rather than treating an unexpected empty page as success. The initial scope does not promise historical retrieval beyond what each provider makes available.
 
-Use graceful shutdown on SIGTERM, release resources, preserve recoverable state and do not publish partial downloads.
+Use graceful shutdown on SIGTERM, release resources and browser contexts, preserve recoverable state and do not publish partial downloads. Adapter listing gaps such as deferred unread/ambiguous rows render runs `partial` rather than successful empties.
 
 See [adapter contract](adapters.md), [configuration](configuration.md), [delivery](delivery.md), [operations](operations.md) and [acceptance criteria](implementation.md).

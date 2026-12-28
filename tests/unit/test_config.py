@@ -10,6 +10,7 @@ import pytest
 from paperless_portal_fetcher.adapters import build_default_registry
 from paperless_portal_fetcher.core.config import AppConfig, parse_config
 from paperless_portal_fetcher.core.errors import InvalidConfiguration
+from paperless_portal_fetcher.core.registry import AdapterRegistry
 
 ENV = {
     "USER_A": "alice",
@@ -460,3 +461,200 @@ def test_configuration_file_errors_and_limits(tmp_path: Path) -> None:
     deep = _write(tmp_path, "version: 1\n" + "a: " + "[" * 25 + "]" * 25 + "\n")
     with pytest.raises(InvalidConfiguration):
         parse_config(deep, environ=ENV, registry=registry)
+
+
+def test_adapter_minimum_interval_configuration_and_defaults(tmp_path: Path) -> None:
+    config = _parse(
+        tmp_path,
+        """
+version: 1
+defaults:
+  interval_seconds: 600
+adapters:
+  fixture:
+    minimum_interval_seconds: 3600
+accounts:
+  - id: account-a
+    adapter: fixture
+    output: inbox
+    intervals_seconds: 0
+    secrets: {username: USER_A, password: PASS_A}
+""".replace("    intervals_seconds: 0\n", ""),
+    )
+    account = config.accounts[0]
+    assert account.adapter_minimum_interval_seconds == 3600
+    assert account.scheduled_interval_seconds == 3600
+    assert config.minimum_interval_for("fixture") == 3600
+    assert config.minimum_interval_for("vrk") == 86400
+
+    longer = _parse(
+        tmp_path,
+        """
+version: 1
+defaults:
+  interval_seconds: 7200
+adapters:
+  fixture:
+    minimum_interval_seconds: 3600
+accounts:
+  - id: account-a
+    adapter: fixture
+    output: inbox
+    secrets: {username: USER_A, password: PASS_A}
+""",
+    )
+    assert longer.accounts[0].scheduled_interval_seconds == 7200
+
+    vrk_default = _parse(
+        tmp_path,
+        """
+version: 1
+accounts:
+  - id: vrk-account
+    adapter: vrk
+    output: vrk/inbox
+    secrets: {username: USER_A, password: PASS_A}
+""",
+    )
+    assert vrk_default.accounts[0].adapter_minimum_interval_seconds == 86400
+    assert vrk_default.accounts[0].scheduled_interval_seconds == 86400
+
+    vrk_reduced = _parse(
+        tmp_path,
+        """
+version: 1
+adapters:
+  vrk:
+    minimum_interval_seconds: 43200
+accounts:
+  - id: vrk-account
+    adapter: vrk
+    output: vrk/inbox
+    secrets: {username: USER_A, password: PASS_A}
+    settings:
+      sources: [mailbox, claims]
+""",
+    )
+    assert vrk_reduced.accounts[0].adapter_minimum_interval_seconds == 43200
+    assert vrk_reduced.accounts[0].settings["sources"] == ("mailbox", "claims")
+
+
+@pytest.mark.parametrize(
+    ("adapters_block", "fragment"),
+    [
+        ("adapters: []\n", "must be a mapping"),
+        (
+            "adapters:\n  unknown_adapter:\n    minimum_interval_seconds: 60\n",
+            "unknown adapter",
+        ),
+        (
+            "adapters:\n  fixture:\n    unexpected: true\n",
+            "unknown key",
+        ),
+        (
+            "adapters:\n  fixture:\n    minimum_interval_seconds: 0\n",
+            "positive integer",
+        ),
+        (
+            "adapters:\n  fixture:\n    minimum_interval_seconds: -5\n",
+            "positive integer",
+        ),
+        (
+            "adapters:\n  fixture:\n    minimum_interval_seconds: true\n",
+            "positive integer",
+        ),
+        (
+            "adapters:\n  fixture:\n    minimum_interval_seconds: '60'\n",
+            "positive integer",
+        ),
+        (
+            "adapters:\n  Bad-Key:\n    minimum_interval_seconds: 60\n",
+            "valid adapter IDs",
+        ),
+    ],
+)
+def test_invalid_adapter_timing_configuration_fails_before_accounts(
+    tmp_path: Path, adapters_block: str, fragment: str
+) -> None:
+    with pytest.raises(InvalidConfiguration, match=fragment):
+        _parse(
+            tmp_path,
+            f"""
+version: 1
+{adapters_block}
+accounts: []
+""",
+        )
+
+
+def test_mandatory_provider_minimum_cannot_be_undercut(tmp_path: Path) -> None:
+    from paperless_portal_fetcher.adapters.fixture import FixtureAdapter
+
+    class LimitedFixture(FixtureAdapter):
+        adapter_id = "limited"
+        description = "Limited test adapter."
+        minimum_interval_seconds = 200
+        mandatory_minimum_interval_seconds = 100
+
+    registry = AdapterRegistry()
+    registry.register(LimitedFixture)
+    text = """
+version: 1
+adapters:
+  limited:
+    minimum_interval_seconds: {value}
+accounts:
+  - id: account-a
+    adapter: limited
+    output: inbox
+    secrets: {{username: USER_A, password: PASS_A}}
+"""
+    with pytest.raises(InvalidConfiguration, match="mandatory"):
+        parse_config(
+            _write(tmp_path, text.format(value=50)),
+            environ=ENV,
+            registry=registry,
+        )
+    accepted = parse_config(
+        _write(tmp_path, text.format(value=150)),
+        environ=ENV,
+        registry=registry,
+    )
+    assert accepted.accounts[0].adapter_minimum_interval_seconds == 150
+
+
+def test_vrk_sources_validation(tmp_path: Path) -> None:
+    def vrk_config(sources: str) -> str:
+        return f"""
+version: 1
+accounts:
+  - id: vrk-account
+    adapter: vrk
+    output: vrk/inbox
+    secrets: {{username: USER_A, password: PASS_A}}
+    settings:
+      sources: {sources}
+"""
+
+    default = _parse(
+        tmp_path,
+        """
+version: 1
+accounts:
+  - id: vrk-account
+    adapter: vrk
+    output: vrk/inbox
+    secrets: {username: USER_A, password: PASS_A}
+""",
+    )
+    assert default.accounts[0].settings["sources"] == ("mailbox", "contracts", "claims")
+    subset = _parse(tmp_path, vrk_config("[claims, mailbox]"))
+    assert subset.accounts[0].settings["sources"] == ("claims", "mailbox")
+    for sources, fragment in [
+        ("[]", "too few items"),
+        ("[mailbox, mailbox]", "must be unique"),
+        ("[mailbox, unknown]", "not one of the allowed options"),
+        ("[mailbox, contracts, claims, mailbox]", "too many items"),
+    ]:
+        with pytest.raises(InvalidConfiguration, match=fragment):
+            _parse(tmp_path, vrk_config(sources))

@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, NoReturn
+from typing import Any, NoReturn, Protocol
 
 from .logging import SafeLogger
 
@@ -23,6 +23,27 @@ class PortalDocument:
     content_type: str | None = None
     created_at: datetime | None = None
     size_bytes: int | None = None
+
+
+@dataclass(frozen=True)
+class ListingIssue:
+    """Sanitized adapter-reported coverage gap for one logical source."""
+
+    source: str
+    reason: str
+    count: int = 1
+
+
+class EnrollmentInteraction(Protocol):
+    """Operator interaction used only during explicit authentication enrollment."""
+
+    async def request_secret(self, label: str) -> str:
+        """Prompt the operator for a non-persisted secret such as a one-time code."""
+        ...
+
+    async def confirm(self, label: str) -> bool:
+        """Ask the operator an explicit yes/no question, defaulting to no."""
+        ...
 
 
 class SecretMap(Mapping[str, str]):
@@ -94,6 +115,9 @@ class AdapterDescriptor:
     supported_content_types: tuple[str, ...]
     authentication_notes: str
     settings_schema: Mapping[str, Any]
+    minimum_interval_seconds: int | None = None
+    mandatory_minimum_interval_seconds: int | None = None
+    supports_interactive_enrollment: bool = False
 
     def public_dict(self) -> dict[str, object]:
         properties = self.settings_schema.get("properties", {})
@@ -107,6 +131,9 @@ class AdapterDescriptor:
             "supported_content_types": list(self.supported_content_types),
             "authentication_notes": self.authentication_notes,
             "settings_keys": settings_keys,
+            "minimum_interval_seconds": self.minimum_interval_seconds,
+            "mandatory_minimum_interval_seconds": self.mandatory_minimum_interval_seconds,
+            "supports_interactive_enrollment": self.supports_interactive_enrollment,
         }
 
     def __repr__(self) -> str:

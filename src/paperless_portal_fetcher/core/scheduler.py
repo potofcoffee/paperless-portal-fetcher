@@ -39,13 +39,13 @@ class Scheduler:
 
     @staticmethod
     def _next_due(account: AccountConfig, summary: AccountRunSummary, now: datetime) -> datetime:
-        if summary.status == "locked":
-            return now + timedelta(seconds=min(float(account.interval_seconds), 10.0))
-        if summary.status == "paused":
-            return now + timedelta(seconds=account.interval_seconds)
+        if summary.status == "skipped" and summary.skip_reason == "account_locked":
+            return now + timedelta(seconds=min(float(account.scheduled_interval_seconds), 10.0))
+        if summary.status == "blocked":
+            return now + timedelta(seconds=account.scheduled_interval_seconds)
         if summary.next_due_at is not None:
             return summary.next_due_at
-        return now + timedelta(seconds=account.interval_seconds)
+        return now + timedelta(seconds=account.scheduled_interval_seconds)
 
     async def run(self, stop_event: asyncio.Event) -> None:
         accounts = {account.id: account for account in self.config.enabled_accounts()}

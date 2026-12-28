@@ -48,7 +48,7 @@ def _account(
     documents: list[dict[str, object]] | None = None,
     settings: dict[str, object] | None = None,
     username_env: str = "CLI_USER",
-    password_env: str = "CLI_PASS",  # noqa: S107 - environment reference name
+    password_env: str = "CLI_PASS",
     **extra: object,
 ) -> dict[str, object]:
     merged: dict[str, object] = {"documents": documents or []}
@@ -79,7 +79,10 @@ def test_adapters_list_requires_no_configuration(
     assert code == 0
     payload = json.loads(capsys.readouterr().out)
     adapters = payload["adapters"]
-    assert [item["adapter_id"] for item in adapters] == ["fixture"]
+    assert [item["adapter_id"] for item in adapters] == ["fixture", "vrk"]
+    vrk = adapters[1]
+    assert vrk["minimum_interval_seconds"] == 86400
+    assert vrk["supports_interactive_enrollment"] is True
     assert adapters[0]["required_secrets"] == ["username", "password"]
     assert "password" not in json.dumps(adapters[0]).lower().replace(
         '"required_secrets": ["username", "password"]', ""
@@ -373,3 +376,17 @@ def test_cli_internal_payload_types_are_json_serializable(
     payload: Any = json.loads(capsys.readouterr().out)
     assert isinstance(payload, dict)
     assert payload["service"]["scheduler"] == "stopped"
+
+
+def test_auth_cli_requires_adapter_support_and_known_account(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _set_env(monkeypatch)
+    args, _root = _setup(tmp_path, [_account("account-a", "person-a/inbox")])
+    assert main([*args, "auth", "--account", "account-a"]) == 1
+    captured = capsys.readouterr()
+    assert "does not support interactive enrollment" in captured.err
+    assert main([*args, "auth", "--account", "missing"]) == 1
+    assert "unknown account" in capsys.readouterr().err

@@ -12,10 +12,11 @@ The executable root script `./paperless-portal-fetcher` wraps Docker Compose v2 
 | `bootstrap` | Create missing local configuration and directories from examples, with restrictive permissions; never overwrite existing files. |
 | `validate` | Validate local configuration, environment references and handoff prerequisites without portal requests. |
 | `up` / `down` / `restart` | Start, stop or restart the scheduler without destroying state. |
-| `status` | Show service and per-account health, last scan, next due time and failure categories without secrets. |
+| `status` | Show service and per-account health, last outcome (`completed`/`partial`/`skipped`/`blocked`/`failed`), skip reason, last attempt/success/scan, timing minimum, next due/eligible UTC time, cooldown, force timestamp, incomplete sources and failure categories without secrets. |
 | `logs` | Show sanitized operational logs. |
-| `fetch --all` / `fetch --account ID` | Trigger a one-shot scan; coordinate with scheduler locks; return a truthful summary and exit code. |
-| `test-account --account ID` | Explicitly test authentication and inbox listing without downloading or publishing. |
+| `fetch --all` / `fetch --account ID` | Trigger a one-shot scan; coordinate with scheduler locks; return a truthful summary and exit code. `--force` is accepted only with `--account ID` and bypasses only the configured timing gate, never provider cooldown, locks, authentication pauses or MFA. |
+| `auth --account ID` | Interactive operator-controlled authentication enrollment for adapters that support it; uses the account lock, private session directory, terminal prompts and no browser control port, never launches a scan, and respects the timing gate without consuming a collection slot. |
+| `test-account --account ID` | Explicitly test authentication and inbox listing without downloading or publishing; respects the timing gate/cooldown and consumes a live-contact slot. |
 | `adapters list` | Describe registered adapters and supported authentication without credentials. |
 | `retry --account ID --document LOCAL_ID --confirm-uncertain` | Explicitly retry uncertain delivery by opaque local ledger identifier, with duplicate warning; without the confirmation flag it refuses safely. |
 | `backup DESTINATION` | Create a consistent private ledger backup; do not include credentials/session files by default. |
@@ -76,7 +77,7 @@ For recursive routing, configure Paperless's recursive consumer (documented as `
 - The operator must be authorized to access every account and comply with the applicable portal rules. Prefer supported official interfaces; do not bypass authentication, rate limits or access controls.
 - `.env` is a local secret-bearing file, typically mode 0600. It is excluded from Git, image layers, backups by default and diagnostics. Docker environment variables are not an encrypted vault and may be readable by users with Docker/host privileges; restrict access accordingly. Protect persisted session data like passwords.
 - Use normal TLS certificate validation, scoped sessions, approved destination origins and restrictive mounts. Treat third-party adapters as trusted code: process-level isolation of credentials is not a sandbox against malicious adapters. Only install reviewed code.
-- No host networking, privileged mode, exposed management endpoint, Docker socket or direct Paperless database access. Document network egress and browser dependencies.
+- No host networking, privileged mode, exposed management endpoint, Docker socket or direct Paperless database access. Document network egress and browser dependencies. The production image includes a pinned Playwright Chromium runtime under `/ms-playwright` with system libraries installed during build; the container stays read-only with dropped capabilities and `no-new-privileges`, and browser sandboxing is not disabled. Interactive enrollment uses a terminal-attached one-off container, never a browser control port.
 - Documents, hashes, session state, backups and portal metadata are sensitive. Minimize retention and access; maintain recovery instructions; never collect analytics or send private data to third parties.
 - Use sanitized structured logs with timestamp, opaque account identifier, operation, status, counts and safe error category. Do not log filenames or raw remote IDs by default. Never log credentials, cookies, tokens, response bodies, personal metadata or expanded config.
 - Restrict debugging (including browser traces and screenshots) to explicitly authorized local investigations in disposable protected storage; no sensitive artifacts in CI or issue reports.

@@ -28,7 +28,7 @@ def _account(
     output: str,
     *,
     settings: dict[str, object] | None = None,
-    password_env: str = "A_PASS",  # noqa: S107 - environment reference name
+    password_env: str = "A_PASS",
 ) -> dict[str, object]:
     return {
         "id": account_id,
@@ -173,7 +173,7 @@ async def test_scheduler_next_due_policy(
     explicit = now + timedelta(seconds=5000)
     base = AccountRunSummary(
         account_id="a-empty",
-        status="ok",
+        status="completed",
         ok=True,
         health="healthy",
     )
@@ -183,7 +183,7 @@ async def test_scheduler_next_due_policy(
             account,
             AccountRunSummary(
                 account_id="a-empty",
-                status="ok",
+                status="completed",
                 ok=True,
                 health="healthy",
                 next_due_at=explicit,
@@ -194,13 +194,19 @@ async def test_scheduler_next_due_policy(
     )
     assert Scheduler._next_due(
         account,
-        AccountRunSummary(account_id="a-empty", status="locked", ok=False, health="unknown"),
+        AccountRunSummary(
+            account_id="a-empty",
+            status="skipped",
+            ok=False,
+            health="unknown",
+            skip_reason="account_locked",
+        ),
         now,
     ) == now + timedelta(seconds=10)
     assert Scheduler._next_due(
         account,
         AccountRunSummary(
-            account_id="a-empty", status="paused", ok=False, health="reauth_required"
+            account_id="a-empty", status="blocked", ok=False, health="reauth_required"
         ),
         now,
     ) == now + timedelta(seconds=600)

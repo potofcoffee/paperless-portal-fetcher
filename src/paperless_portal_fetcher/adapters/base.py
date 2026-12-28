@@ -17,6 +17,8 @@ from typing import Any, ClassVar
 from ..core.models import (
     AdapterContext,
     AdapterDescriptor,
+    EnrollmentInteraction,
+    ListingIssue,
     PortalDocument,
     SecretMap,
     TimeoutPolicy,
@@ -36,6 +38,9 @@ class BaseAdapter(ABC):
     optional_secrets: ClassVar[tuple[str, ...]] = ()
     supported_content_types: ClassVar[tuple[str, ...]] = ()
     authentication_notes: ClassVar[str]
+    minimum_interval_seconds: ClassVar[int | None] = None
+    mandatory_minimum_interval_seconds: ClassVar[int | None] = None
+    supports_interactive_enrollment: ClassVar[bool] = False
 
     def __init__(self, context: AdapterContext) -> None:
         self.context = context
@@ -58,6 +63,9 @@ class BaseAdapter(ABC):
             supported_content_types=tuple(cls.supported_content_types),
             authentication_notes=cls.authentication_notes,
             settings_schema=dict(cls.settings_schema()),
+            minimum_interval_seconds=cls.minimum_interval_seconds,
+            mandatory_minimum_interval_seconds=cls.mandatory_minimum_interval_seconds,
+            supports_interactive_enrollment=cls.supports_interactive_enrollment,
         )
         _validate_descriptor(descriptor)
         return descriptor
@@ -73,6 +81,18 @@ class BaseAdapter(ABC):
     @abstractmethod
     def download_document(self, document: PortalDocument) -> AsyncIterator[bytes]:
         """Stream the original document bytes or raise a typed error."""
+
+    def listing_issues(self) -> tuple[ListingIssue, ...]:
+        """Return sanitized coverage gaps observed during the latest listing."""
+
+        return ()
+
+    async def enroll_interactive(self, interaction: EnrollmentInteraction) -> None:
+        """Perform explicit operator-controlled authentication enrollment."""
+
+        from ..core.errors import InvalidConfiguration
+
+        raise InvalidConfiguration("adapter does not support interactive enrollment")
 
     @abstractmethod
     async def close(self) -> None:
@@ -100,11 +120,27 @@ def _validate_descriptor(descriptor: AdapterDescriptor) -> None:
             raise InvalidConfiguration("adapter secret names must be conservative lowercase slugs")
     if descriptor.settings_schema.get("type") != "object":
         raise InvalidConfiguration("adapter settings schema must describe an object")
+    for field_name in ("minimum_interval_seconds", "mandatory_minimum_interval_seconds"):
+        value = getattr(descriptor, field_name)
+        if value is not None and (
+            not isinstance(value, int) or isinstance(value, bool) or value <= 0
+        ):
+            raise InvalidConfiguration(f"adapter {field_name} must be a positive integer")
+    if (
+        descriptor.minimum_interval_seconds is not None
+        and descriptor.mandatory_minimum_interval_seconds is not None
+        and descriptor.minimum_interval_seconds < descriptor.mandatory_minimum_interval_seconds
+    ):
+        raise InvalidConfiguration(
+            "adapter minimum interval must not be below its mandatory minimum"
+        )
 
 
 __all__ = [
     "AdapterContext",
     "BaseAdapter",
+    "EnrollmentInteraction",
+    "ListingIssue",
     "PortalDocument",
     "SecretMap",
     "TimeoutPolicy",

@@ -1,0 +1,29 @@
+# Synthetic opt-in example for the Mein VRK adapter.
+# This account stays disabled until an operator has permission, reviewed
+# credentials and completed an explicit live smoke test for each enabled source.
+# Copy the relevant sections into config.yaml after editing .env locally.
+version: 1
+
+defaults:
+  interval_seconds: 21600
+  request_timeout_seconds: 60
+  max_document_bytes: 104857600
+  max_attempts: 3
+
+adapters:
+  vrk:
+    # Default recommendation is 86400 seconds (rolling 24 hours). A deliberate
+    # lower value must be documented for the deployment and respect provider rules.
+    minimum_interval_seconds: 86400
+
+accounts:
+  - id: vrk-a
+    adapter: vrk
+    enabled: false
+    output: person-a/vrk
+    secrets:
+      username: VRK_A_USERNAME
+      password: VRK_A_PASSWORD
+    settings:
+      # Start with only live-verified sources; omit unverified paths.
+      sources: [mailbox, contracts, claims]

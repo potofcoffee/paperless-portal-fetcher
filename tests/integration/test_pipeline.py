@@ -30,7 +30,7 @@ def _account(
     documents: list[dict[str, object]],
     *,
     username_env: str = "A_USER",
-    password_env: str = "A_PASS",  # noqa: S107 - environment reference name, not a value
+    password_env: str = "A_PASS",
     settings: dict[str, object] | None = None,
     **extra: object,
 ) -> dict[str, object]:
@@ -354,7 +354,8 @@ async def test_rate_limit_cooldown_is_persisted_and_honored(
     # Both manual and scheduled runs are skipped while cooling down.
     harness.clock.advance(10)
     skipped = await harness.runner.run_account("account-a", manual=True)
-    assert skipped.status == "cooldown"
+    assert skipped.status == "skipped"
+    assert skipped.skip_reason == "provider_cooldown"
     assert skipped.ok is False
     assert _consume_files(harness) == []
 
@@ -433,7 +434,7 @@ async def test_account_failure_isolation_pause_and_manual_recovery(
 
     second_expiring = await harness.runner.run_account("expiring")
     assert second_expiring.ok is False
-    assert second_expiring.status == "paused"
+    assert second_expiring.status == "blocked"
     assert second_expiring.health == "reauth_required"
     assert second_expiring.error_category == "reauthentication_required"
     record = harness.store.get_account("expiring")
@@ -445,7 +446,7 @@ async def test_account_failure_isolation_pause_and_manual_recovery(
     # Scheduled runs do not retry a paused account.
     harness.clock.advance(5)
     paused_skip = await harness.runner.run_account("expiring", manual=False)
-    assert paused_skip.status == "paused"
+    assert paused_skip.status == "blocked"
     record = harness.store.get_account("expiring")
     assert record is not None
     assert record.last_attempt_at == last_attempt
@@ -481,7 +482,8 @@ async def test_concurrent_runs_for_same_account_do_not_overlap(
     summaries = [first, second]
     assert sorted(summary.ok for summary in summaries) == [False, True]
     locked = next(summary for summary in summaries if not summary.ok)
-    assert locked.status == "locked"
+    assert locked.status == "skipped"
+    assert locked.skip_reason == "account_locked"
     assert locked.error_category == "account_locked"
     assert len(_consume_files(harness)) == 1
 
@@ -508,11 +510,11 @@ async def test_listing_failure_and_unknown_adapter_exception_are_safe(
     )
     harness = harness_factory(config, env=ENV)
     limited = await harness.runner.run_account("limited-list")
-    assert limited.status == "error"
+    assert limited.status == "failed"
     assert limited.health == "cooldown"
     assert limited.error_category == "rate_limited"
     transient = await harness.runner.run_account("transient-list")
-    assert transient.status == "error"
+    assert transient.status == "failed"
     assert transient.health == "degraded"
     assert transient.error_category == "transient_provider_error"
     assert len(harness.sleeps) == 1
@@ -894,7 +896,7 @@ async def test_request_timeouts_bound_listing_and_downloads(
     harness = harness_factory(config, env=ENV)
     list_summary = await harness.runner.run_account("slow-list")
     assert list_summary.ok is False
-    assert list_summary.status == "error"
+    assert list_summary.status == "failed"
     assert list_summary.error_category == "transient_provider_error"
     download_summary = await harness.runner.run_account("slow-download")
     assert download_summary.ok is False
@@ -923,7 +925,7 @@ async def test_storage_failure_and_symlink_routes_fail_closed(
     (harness.handoff / "consume" / "person-a").symlink_to(outside)
     summary = await harness.runner.run_account("account-a")
     assert summary.ok is False
-    assert summary.status == "error"
+    assert summary.status == "failed"
     assert summary.health == "error"
     assert summary.uncertain == 1
     assert summary.error_category == "unsupported_handoff_layout"
@@ -1047,7 +1049,7 @@ async def test_removed_account_preserves_ledger_and_refuses_reassignment(
     harness.reload(config_text=reassigned)
     conflict = await harness.runner.run_account("account-a")
     assert conflict.ok is False
-    assert conflict.status == "error"
+    assert conflict.status == "failed"
     assert conflict.health == "error"
     assert conflict.error_category == "state_conflict"
     record = harness.store.get_account("account-a")

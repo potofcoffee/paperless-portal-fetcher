@@ -64,7 +64,7 @@ def test_registry_contract_and_public_descriptors() -> None:
     registry = build_default_registry()
     assert registry.has("fixture")
     descriptors = registry.descriptors()
-    assert [descriptor.adapter_id for descriptor in descriptors] == ["fixture"]
+    assert [descriptor.adapter_id for descriptor in descriptors] == ["fixture", "vrk"]
     descriptor = registry.descriptor("fixture")
     assert descriptor.contract_version == 1
     assert descriptor.required_secrets == ("username", "password")
@@ -73,6 +73,10 @@ def test_registry_contract_and_public_descriptors() -> None:
     assert public["adapter_id"] == "fixture"
     assert public["authentication_notes"]
     assert "settings_keys" in public
+    vrk_descriptor = registry.descriptor("vrk")
+    assert vrk_descriptor.minimum_interval_seconds == 86400
+    assert vrk_descriptor.supports_interactive_enrollment is True
+    assert vrk_descriptor.required_secrets == ("username", "password")
     assert "synthetic-password" not in repr(descriptor)
     with pytest.raises(InvalidConfiguration):
         registry.descriptor("unknown")

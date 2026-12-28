@@ -28,6 +28,10 @@ defaults:
   max_document_bytes: 104857600
   max_attempts: 3
 
+adapters:
+  vrk:
+    minimum_interval_seconds: 86400
+
 accounts:
   - id: insurance-a
     adapter: example_insurance
@@ -75,10 +79,12 @@ All intervals, timeouts, attempt counts and byte limits are validated as positiv
 
 Each account may override any of the same four keys; omitted values inherit `defaults`. An explicit provider-specific rate-limit cooldown delays the next run independently of the polling interval. Adapters may further restrict settings through their declared settings schema.
 
+An optional top-level `adapters` mapping is keyed by registered adapter ID and currently accepts only `minimum_interval_seconds`. The value must be a positive integer within 1–604800 seconds; unknown adapter IDs, unknown keys, booleans, strings, zero and negative values are rejected before network access. An override replaces the adapter descriptor default (for example `vrk` defaults to 86400) but must not go below a descriptor's `mandatory_minimum_interval_seconds` when declared; deliberate reductions below a recommendation must be documented for the deployment. Existing configurations without `adapters` stay compatible. The scheduler cadence is the longer of the account interval/default and the effective adapter minimum; a persistent rolling gate applies the minimum to manual fetch, `test-account` and `auth`, with only explicit `fetch --account ID --force` allowed to bypass the timing gate while never bypassing provider cooldown, pauses, MFA or locks. See [Mein VRK adapter](../adapters/vrk.md).
+
 ## Validation
 
 - Require known schema and adapter versions; fail on unknown keys, duplicate account IDs, invalid field types, unknown adapters and undeclared secret or settings keys.
-- Use safe YAML loading with input size/depth limits; reject duplicate YAML keys, unsafe constructors and unexpected shapes.
+- Use safe YAML loading with input size/depth limits; reject duplicate YAML keys, anchors/aliases, unsafe constructors and unexpected shapes.
 - Validate account and adapter IDs against a conservative slug format; reject unsafe paths, absolute paths, traversal, reserved components and symlink escapes. `output` is relative to the consume root and unique for each enabled account. Path components allow conservative ASCII letters, digits, `.`, `_` and `-`, reject leading dots, trailing dots, control characters, backslashes and reserved device names.
 - Reject overlapping account output directories, including ancestor/descendant paths, across configured accounts.
 - Validate adapter settings against the adapter's strict declared schema; unknown settings keys fail and schema defaults are applied.
