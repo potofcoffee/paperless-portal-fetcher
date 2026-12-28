@@ -1,6 +1,6 @@
 # Configuration and secret handling
 
-Status: initial specification.
+Status: implemented (configuration schema v1).
 
 ## Files and mounts
 
@@ -64,15 +64,25 @@ INSURANCE_B_PASSWORD=
 
 The YAML `secrets` mapping contains **environment variable names**, never values. Compose must explicitly inject the deployment's `.env` file using `env_file`; Compose interpolation alone does not populate container environment variables. The core resolves the names, verifies required values and supplies only the resolved account-specific mapping to the adapter. Do not mount or read the host `.env` file from adapters. Avoid generic string substitution or evaluating expressions in YAML.
 
-The default settings are proposals for the first implementation. All intervals, timeouts, attempt counts and byte limits must be validated positive, bounded and documented. Adapters may further restrict them to satisfy provider requirements. An explicit provider-specific cooldown can delay the next run.
+All intervals, timeouts, attempt counts and byte limits are validated as positive and bounded:
+
+| Setting | Default | Accepted range |
+| --- | --- | --- |
+| `interval_seconds` | `21600` | `60`–`604800` (7 days) |
+| `request_timeout_seconds` | `60` | `1`–`600` |
+| `max_document_bytes` | `104857600` | `1`–`1073741824` |
+| `max_attempts` | `3` | `1`–`10` |
+
+Each account may override any of the same four keys; omitted values inherit `defaults`. An explicit provider-specific rate-limit cooldown delays the next run independently of the polling interval. Adapters may further restrict settings through their declared settings schema.
 
 ## Validation
 
 - Require known schema and adapter versions; fail on unknown keys, duplicate account IDs, invalid field types, unknown adapters and undeclared secret or settings keys.
 - Use safe YAML loading with input size/depth limits; reject duplicate YAML keys, unsafe constructors and unexpected shapes.
-- Validate account and adapter IDs against a conservative slug format; reject unsafe paths, absolute paths, traversal, reserved components and symlink escapes. `output` is relative to the consume root and unique for each enabled account.
-- Reject overlapping account output directories, including ancestor/descendant paths.
-- Resolve required secrets for enabled accounts only; missing credentials are reported by reference name without values. Empty required values are invalid. Disabled accounts must not initiate network access.
+- Validate account and adapter IDs against a conservative slug format; reject unsafe paths, absolute paths, traversal, reserved components and symlink escapes. `output` is relative to the consume root and unique for each enabled account. Path components allow conservative ASCII letters, digits, `.`, `_` and `-`, reject leading dots, trailing dots, control characters, backslashes and reserved device names.
+- Reject overlapping account output directories, including ancestor/descendant paths, across configured accounts.
+- Validate adapter settings against the adapter's strict declared schema; unknown settings keys fail and schema defaults are applied.
+- Resolve required secrets for enabled accounts only; missing credentials are reported by reference name without values. Empty or whitespace-only values are invalid for any referenced secret on an enabled account. Required secret names must be mapped for disabled accounts too, but their environment values are not resolved. Disabled accounts must not initiate network access.
 - Treat configuration errors as startup/validation failures with a non-zero exit; do not begin an invalid configuration. Runtime failures remain account-local.
 - Store only secret references in non-secret diagnostics. Never output complete environment, expanded configuration, authorization headers or session storage.
 
@@ -80,4 +90,4 @@ The default settings are proposals for the first implementation. All intervals, 
 
 Account IDs identify persistent ledger and session namespaces. Keep them stable across restarts. Never reuse an ID for another portal identity. Changes to credentials for the same identity may invalidate its session; operator-confirmed changes of identity require a new account ID. Detect adapter ID or output changes for an existing account and refuse silent state reassignment. Removing an account does not delete its ledger, documents or session automatically.
 
-Status and config validation work without real portal network calls. Connection testing is a separate explicit operation.
+Status and config validation work without real portal network calls. Connection testing is a separate explicit operation (`test-account`).

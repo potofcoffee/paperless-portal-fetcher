@@ -1,6 +1,6 @@
 # Implementation milestones and acceptance criteria
 
-Status: initial specification. This document orders implementation work; it does not mark features complete.
+Status: milestones 1–4 are implemented and verified through the central script. Milestone 5 remains pending selection of a real provider with the maintainer.
 
 ## Milestone 1: repository and Docker foundation
 

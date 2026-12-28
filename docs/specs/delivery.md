@@ -1,6 +1,6 @@
 # State, deduplication and filesystem delivery
 
-Status: initial specification.
+Status: implemented.
 
 ## Persistent state
 
@@ -26,9 +26,9 @@ The fetcher cannot detect copies already imported by email or manually without c
 
 1. Acquire exclusive account/run ownership (including between scheduled and manual invocations). Enumerate and check the persistent ledger.
 2. Stream each document into a unique, private staging file under `/handoff/staging`. Enforce byte and duration limits. Compute its SHA-256 digest as it streams.
-3. Validate completion and expected bytes/size, supported type and file signature. For PDF v1, require plausible complete PDF structure and a parser-based validation; reject login/error HTML, empty, incomplete or malformed files. Do not execute documents, decrypt password-protected content, discard originals or rewrite bytes. For v1, do not publish encrypted PDFs that cannot be validated without a password; report them as blocked for operator attention, without extraction or decryption. Retain the original only in private bounded recovery storage when appropriate. Adding password-aware delivery is a separate decision.
+3. Validate completion and expected bytes/size, supported type and file signature. For PDF v1, require plausible complete PDF structure and a parser-based validation (strict `pypdf` parsing, PDF header and `%%EOF` marker, at least one page); reject login/error HTML, empty, incomplete or malformed files. Do not execute documents, decrypt password-protected content, discard originals or rewrite bytes. For v1, do not publish encrypted PDFs that cannot be validated without a password; report them as blocked (`encrypted_pdf`) for operator attention, without extraction or decryption. The private staged temporary copy is discarded for blocked encrypted files. Adding password-aware delivery is a separate decision.
 4. Sanitize the basename, confine its resolved path to the configured output directory, reject symlinks and path traversal, and select a deterministic collision-safe filename including a stable digest/identity suffix. Never overwrite another file.
-5. Persist a transactionally recoverable pending-delivery record with digest and destination; flush the complete staged file and publish using an atomic same-filesystem, no-clobber operation (e.g. atomic hard-link creation followed by unlink of staging, or a supported no-replace rename). Flush directory metadata where supported.
+5. Persist a transactionally recoverable pending-delivery record with digest and destination; flush the complete staged file and publish using an atomic same-filesystem, no-clobber operation. The implementation records a pending record, then a `publication_started_at` marker immediately before performing an atomic hard-link creation into the consume directory, flushes file and directory metadata, marks the item handed off only after publication succeeds, and then removes the staging link.
 6. Mark the item as handed off in SQLite only after publication succeeds. Record duplicate aliases without re-publishing. Preserve enough evidence to reconcile pending work on restart.
 
 Paperless must never see a partially written document. Stage outside the watched tree; do not rely on filename extensions or watcher timing. Both staging and consume must be on the same filesystem and mount namespace, support the atomic operation used, and be validated at runtime. Reject unsupported layouts rather than silently fall back to a visible copy.
@@ -39,10 +39,10 @@ SQLite and a filesystem watcher cannot share one transaction. With filesystem-on
 
 - Before successful publication: retain recoverable staged content or re-download on retry. Do not mark as handed off.
 - Pending delivery with matching complete destination present: reconcile by digest and record handoff.
-- Pending delivery with destination absent: distinguish demonstrably unpublished work from ambiguous disappearance after publication wherever possible. If evidence cannot resolve whether Paperless consumed the file, mark `delivery_uncertain`, keep available staged bytes and surface it in status. Do not silently mark success.
+- Pending delivery with destination absent: distinguish demonstrably unpublished work from ambiguous disappearance after publication wherever possible. A pending record whose `publication_started_at` marker is unset, with intact staged bytes matching the recorded digest, was demonstrably not published; recovery validates and publishes it. A pending record whose publication was started, or an already uncertain record with no destination, is ambiguous because the file may have been consumed before the ledger commit; mark `delivery_uncertain`, keep available staged bytes and surface it in status. Do not silently mark success.
 - Operator can explicitly retry an uncertain item after checking Paperless, acknowledging possible duplicate consumption. Retrying uses deterministic identity and normal validation.
 - Never overwrite a mismatched existing destination. Report conflict and keep evidence safely.
-- Clean stale temporary files only when they are known to be unreferenced; do not remove published files. Bound staging size and report capacity exhaustion.
+- Clean stale temporary files only when they are known to be unreferenced; do not remove published files. Referenced staged bytes for pending or uncertain records are retained. Bound staging size with the configured document limit and report capacity exhaustion (`capacity_exceeded`) without partial publication.
 
 This protocol favors complete delivery and visible failures rather than an impossible exactly-once promise. The normal terminal state is `handed_off`, meaning the file was published, not necessarily OCRed, imported, classified or retained by Paperless.
 

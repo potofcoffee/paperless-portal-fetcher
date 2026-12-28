@@ -1,6 +1,6 @@
 # Operations, deployment and security
 
-Status: initial specification. All commands are proposed until the implementation exists.
+Status: implemented for milestones 1–4. Commands below are provided by the central `./paperless-portal-fetcher` script.
 
 ## Central management script
 
@@ -17,20 +17,30 @@ The executable root script `./paperless-portal-fetcher` wraps Docker Compose v2 
 | `fetch --all` / `fetch --account ID` | Trigger a one-shot scan; coordinate with scheduler locks; return a truthful summary and exit code. |
 | `test-account --account ID` | Explicitly test authentication and inbox listing without downloading or publishing. |
 | `adapters list` | Describe registered adapters and supported authentication without credentials. |
-| `retry --account ID --document LOCAL_ID --confirm-uncertain` | Explicitly retry uncertain delivery by opaque local ledger identifier, with duplicate warning. |
+| `retry --account ID --document LOCAL_ID --confirm-uncertain` | Explicitly retry uncertain delivery by opaque local ledger identifier, with duplicate warning; without the confirmation flag it refuses safely. |
 | `backup DESTINATION` | Create a consistent private ledger backup; do not include credentials/session files by default. |
 | `format` / `lint` / `typecheck` / `test` | Run development tasks in reproducible development containers. |
 | `check` | Run all quality gates without real credentials, portals or the real consume directory. |
 | `build` | Build pinned production and development images. |
+| `smoke` | Exercise the production container with disposable synthetic configuration and handoff directories. |
+| `lock` | Regenerate the committed `uv.lock` in a pinned container. |
 
-The central script must expose help, propagate exit codes, prevent accidental live access from test commands and resolve files relative to the repository root. Additional dependency management commands may be implemented as needed, but must also go through the script. Destructive repair or state restoration requires explicit flags and backup/maintenance instructions.
+The central script exposes help, propagates exit codes, prevents accidental live access from test commands and resolves files relative to the repository root. Development containers do not mount `.env`, `/data` or `/handoff`. Destructive repair or state restoration requires explicit flags and backup/maintenance instructions; no command automatically deletes state, consumed files or credentials.
+
+### Backup and recovery
+
+`./paperless-portal-fetcher backup DESTINATION` writes a consistent SQLite snapshot using SQLite's online backup API, verifies the snapshot integrity, sets mode `0600`, refuses to overwrite an existing destination and does not include session files. Before applying migrations to an existing ledger, the service writes a pre-migration backup under `/data/backups/`.
+
+To restore from a backup, stop the service, preserve the current `/data` directory, place the verified snapshot at `/data/state.sqlite3`, remove stale `-wal`/`-shm` companion files if present, and restart the service. Sessions may require reauthentication after restore, but the delivery ledger is preserved. Review `status` for `delivery_uncertain` items and use `retry` only after checking Paperless for possible duplicates.
 
 ## Proposed Compose layout
 
 ```yaml
 services:
   fetcher:
-    build: .
+    build:
+      context: .
+      target: runtime
     restart: unless-stopped
     env_file:
       - .env
@@ -42,6 +52,7 @@ services:
       - no-new-privileges:true
     cap_drop:
       - ALL
+    read_only: true
 ```
 
 The eventual Dockerfile must define a non-root runtime identity, pinned runtime dependencies and a proper signal-aware entry point. Production configuration may use a versioned GHCR image after release automation exists. Do not publish ports. Keep browser dependencies optional or scoped to the adapters requiring them, with a working browser sandbox; do not run the container privileged or disable security mechanisms merely to launch a browser.

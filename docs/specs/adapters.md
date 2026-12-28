@@ -1,6 +1,6 @@
 # Adapter contract
 
-Status: initial specification. Contract version 1 describes the intended public boundary; it is not implemented yet.
+Status: contract version 1 is implemented in `src/paperless_portal_fetcher/adapters/base.py` with strict settings schemas in `core/settings_schema.py` and the explicit registry in `core/registry.py`. The bundled `fixture` adapter is the reference implementation; no production provider adapter is included yet.
 
 ## Responsibilities
 
@@ -55,6 +55,8 @@ class BaseAdapter(ABC):
 Async iterator implementations normally use async generators. The core applies overall timeouts, maximum sizes and bounded chunks while consuming streams, and closes iterators when cancelled. `created_at`, when available, must be timezone-aware. Do not invent dates, sizes or revisions.
 
 `AdapterContext` supplies the stable account ID, validated non-secret adapter settings, an immutable/redacted mapping of only that account's resolved secrets, a private account session directory, scoped logging and core timeout policy. Each registered adapter declares its settings schema, required/optional secret names, supported file types and authentication limitations. No secret values or live session data appear in descriptors or `repr` output.
+
+Bundled adapters live under `src/paperless_portal_fetcher/adapters/<provider_id>/` and are registered explicitly in `adapters/__init__.py`. Adapter settings are validated against a strict JSON-Schema-like declaration (object schemas with explicit properties, required keys, types, bounds, enums, formats and defaults; `additionalProperties` must be `false`). The validated settings passed to an adapter are recursively immutable. See [the fixture adapter](../adapters/fixture.md) for a reference implementation and synthetic test coverage.
 
 ## Identity and enumeration
 

@@ -1,6 +1,6 @@
 # Requirements and architecture
 
-Status: initial specification, 2026-12-28.
+Status: implemented for milestones 1–4, 2026-12-28. Provider adapters beyond the synthetic fixture are not implemented.
 
 ## Purpose
 
