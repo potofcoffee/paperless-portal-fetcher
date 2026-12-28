@@ -1,0 +1,48 @@
+# Synthetic configuration example for paperless-portal-fetcher.
+# Copy with ./paperless-portal-fetcher bootstrap, then edit locally.
+# Secret values never belong in this file; only environment variable names.
+version: 1
+
+defaults:
+  interval_seconds: 21600
+  request_timeout_seconds: 60
+  max_document_bytes: 104857600
+  max_attempts: 3
+
+accounts:
+  - id: fixture-a
+    adapter: fixture
+    enabled: true
+    output: person-a/fixture
+    secrets:
+      username: FIXTURE_A_USERNAME
+      password: FIXTURE_A_PASSWORD
+    settings:
+      pagination_size: 2
+      documents:
+        - remote_id: demo-invoice-001
+          filename: demo-invoice-001.pdf
+          revision: "1"
+          content: pdf
+          text: Synthetic example invoice for person A
+        - remote_id: demo-statement-002
+          filename: demo-statement-002.pdf
+          revision: "1"
+          content: pdf
+          text: Synthetic example statement for person A
+
+  - id: fixture-b
+    adapter: fixture
+    enabled: true
+    output: person-b/fixture
+    interval_seconds: 43200
+    secrets:
+      username: FIXTURE_B_USERNAME
+      password: FIXTURE_B_PASSWORD
+    settings:
+      documents:
+        - remote_id: demo-letter-001
+          filename: demo-letter-001.pdf
+          revision: "1"
+          content: pdf
+          text: Synthetic example letter for person B

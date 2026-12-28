@@ -1,0 +1,27 @@
+# Deployment secrets and local configuration
+.env
+.env.*
+!.env.example
+config.yaml
+
+# Runtime state and document handoff data
+data/
+handoff/
+*.sqlite3
+*.sqlite3-*
+*.db
+
+# Local caches and build artifacts
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+dist/
+build/
+*.egg-info/
+
+.uv-cache/

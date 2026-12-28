@@ -1,0 +1,537 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Central management entry point for paperless-portal-fetcher.
+set -Eeuo pipefail
+
+ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+readonly ROOT
+readonly PROD_IMAGE="paperless-portal-fetcher:local"
+readonly DEV_IMAGE="paperless-portal-fetcher:dev"
+readonly PYTHON_IMAGE="python:3.12.16-slim-bookworm@sha256:632b142d1919e68b62ff253ce73cec78dc0ea7ae7809f096f50e36311ac3d0b2"
+readonly UV_VERSION="0.9.7"
+
+readonly HOST_UID="$(id -u)"
+readonly HOST_GID="$(id -g)"
+export FETCHER_UID="${HOST_UID}"
+export FETCHER_GID="${HOST_GID}"
+export COMPOSE_PROJECT_NAME="${COMPOSE_PROJECT_NAME:-paperless-portal-fetcher}"
+SMOKE_TMP_DIR=""
+SMOKE_PROJECT=""
+
+log() {
+  printf '%s\n' "$*" >&2
+}
+
+die() {
+  printf 'error: %s\n' "$*" >&2
+  exit 1
+}
+
+require_docker() {
+  command -v docker >/dev/null 2>&1 || die "docker is required"
+  docker compose version >/dev/null 2>&1 || die "Docker Compose v2 is required"
+}
+
+# Production Compose uses the deployment's .env for interpolation and env_file.
+compose_prod() {
+  require_docker
+  docker compose --project-directory "$ROOT" -f "$ROOT/compose.yaml" "$@"
+}
+
+# Development Compose intentionally does not read .env or mount runtime data.
+compose_dev() {
+  require_docker
+  docker compose --project-directory "$ROOT" -f "$ROOT/compose.dev.yaml" "$@"
+}
+
+image_exists() {
+  docker image inspect "$1" >/dev/null 2>&1
+}
+
+ensure_prod_image() {
+  if ! image_exists "$PROD_IMAGE"; then
+    log "Building production image ${PROD_IMAGE}..."
+    compose_prod_build_image
+  fi
+}
+
+compose_prod_build_image() {
+  # Build does not need deployment configuration. Provide a harmless placeholder
+  # only when Compose requires the handoff interpolation to be non-empty.
+  PAPERLESS_HANDOFF_DIR="${PAPERLESS_HANDOFF_DIR:-${ROOT}/.compose-build-unused}" \
+    compose_prod build fetcher
+}
+
+ensure_dev_image() {
+  if ! image_exists "$DEV_IMAGE"; then
+    log "Building development image ${DEV_IMAGE}..."
+    compose_dev build dev
+  fi
+}
+
+run_dev() {
+  ensure_dev_image
+  compose_dev run --rm --no-deps dev "$@"
+}
+
+run_fetcher() {
+  require_deployment
+  ensure_prod_image
+  compose_prod run --rm --no-deps fetcher "$@"
+}
+
+require_deployment() {
+  [[ -e "$ROOT/.env" ]] || die "missing .env; run ./paperless-portal-fetcher bootstrap first"
+  [[ -e "$ROOT/config.yaml" ]] || die "missing config.yaml; run ./paperless-portal-fetcher bootstrap first"
+}
+
+usage() {
+  cat <<'EOF'
+paperless-portal-fetcher - fetch provider documents into a Paperless handoff directory
+
+Usage: ./paperless-portal-fetcher <command> [options]
+
+Deployment commands:
+  bootstrap                 Create missing .env, config.yaml and local directories
+  validate                  Validate config, secrets and handoff prerequisites offline
+  up                        Start the scheduled fetcher service
+  down                      Stop the fetcher service without destroying state
+  restart                   Validate config and recreate the fetcher service
+  status                    Show service and per-account health without secrets
+  healthcheck               Internal container liveness check
+  logs [docker logs args]   Show sanitized service logs
+  fetch --all               Run a one-shot scan for every enabled account
+  fetch --account ID        Run a one-shot scan for one enabled account
+  test-account --account ID Test authentication and listing without downloading
+  adapters list             List registered adapters and authentication notes
+  retry --account ID --document LOCAL_ID --confirm-uncertain
+                            Retry an uncertain delivery record after acknowledgement
+  backup DESTINATION        Write a consistent SQLite ledger backup (not sessions)
+
+Development commands:
+  format                    Format source with Ruff
+  lint                      Lint source with Ruff
+  typecheck                 Run strict mypy type checking
+  test                      Run the pytest suite
+  check                     Run all quality gates without real credentials or handoff data
+  build                     Build production and development images
+  smoke                     Build-check and smoke-test the production container
+  lock                      Regenerate uv.lock in a reproducible container
+  help                      Show this help
+
+Notes:
+  All Python, formatting, testing and application commands run in Docker.
+  Secrets come only from .env via Compose env_file. Never commit .env, config.yaml,
+  state, handoff data, sessions or documents.
+EOF
+}
+
+cmd_bootstrap() {
+  umask 077
+  local created=0
+  if [[ ! -e "$ROOT/.env" ]]; then
+    cp "$ROOT/.env.example" "$ROOT/.env"
+    chmod 0600 "$ROOT/.env"
+    printf 'Created %s (mode 0600)\n' "$ROOT/.env"
+    created=1
+  else
+    printf 'Keeping existing %s\n' "$ROOT/.env"
+  fi
+  if [[ ! -e "$ROOT/config.yaml" ]]; then
+    cp "$ROOT/config.example.yaml" "$ROOT/config.yaml"
+    chmod 0600 "$ROOT/config.yaml"
+    printf 'Created %s (mode 0600)\n' "$ROOT/config.yaml"
+    created=1
+  else
+    printf 'Keeping existing %s\n' "$ROOT/config.yaml"
+  fi
+
+  local dir
+  for dir in "$ROOT/data" "$ROOT/handoff/staging" "$ROOT/handoff/consume"; do
+    if [[ ! -e "$dir" ]]; then
+      mkdir -p "$dir"
+      created=1
+      printf 'Created %s\n' "$dir"
+    fi
+  done
+  chmod 0700 "$ROOT/data" "$ROOT/handoff/staging" 2>/dev/null || true
+  chmod 0750 "$ROOT/handoff/consume" 2>/dev/null || true
+  if [[ "$created" -eq 0 ]]; then
+    printf 'Bootstrap complete; existing files were preserved.\n'
+  else
+    printf 'Bootstrap complete. Review .env and config.yaml before starting.\n'
+  fi
+}
+
+cmd_validate() {
+  run_fetcher validate
+}
+
+cmd_up() {
+  run_fetcher validate
+  ensure_prod_image
+  compose_prod up -d --no-build fetcher
+}
+
+cmd_down() {
+  PAPERLESS_HANDOFF_DIR="${PAPERLESS_HANDOFF_DIR:-${ROOT}/.compose-down-unused}" \
+    compose_prod down
+}
+
+cmd_restart() {
+  run_fetcher validate
+  ensure_prod_image
+  compose_prod up -d --no-build --force-recreate fetcher
+}
+
+cmd_status() {
+  run_fetcher status
+}
+
+cmd_healthcheck() {
+  run_fetcher healthcheck
+}
+
+cmd_logs() {
+  require_deployment
+  compose_prod logs --no-color "$@" fetcher
+}
+
+cmd_fetch() {
+  local saw_all=0
+  local saw_account=0
+  local arg
+  for arg in "$@"; do
+    case "$arg" in
+      --all) saw_all=1 ;;
+      --account) saw_account=1 ;;
+      -h|--help)
+        printf 'Usage: ./paperless-portal-fetcher fetch --all | --account ID\n'
+        return 0
+        ;;
+    esac
+  done
+  if [[ "$saw_all" -eq 0 && "$saw_account" -eq 0 ]]; then
+    die "fetch requires --all or --account ID"
+  fi
+  if [[ "$saw_all" -eq 1 && "$saw_account" -eq 1 ]]; then
+    die "fetch accepts either --all or --account ID, not both"
+  fi
+  run_fetcher fetch "$@"
+}
+
+cmd_test_account() {
+  if [[ $# -lt 2 || "$1" != "--account" ]]; then
+    die "test-account requires --account ID"
+  fi
+  run_fetcher test-account "$@"
+}
+
+cmd_adapters() {
+  if [[ "${1:-}" != "list" ]]; then
+    die "usage: ./paperless-portal-fetcher adapters list"
+  fi
+  ensure_prod_image
+  docker run --rm --read-only --cap-drop ALL --security-opt no-new-privileges:true \
+    "$PROD_IMAGE" adapters list
+}
+
+cmd_retry() {
+  run_fetcher retry "$@"
+}
+
+cmd_backup() {
+  if [[ $# -ne 1 ]]; then
+    die "usage: ./paperless-portal-fetcher backup DESTINATION"
+  fi
+  local arg="$1"
+  local dest
+  if [[ "$arg" = /* ]]; then
+    dest="$arg"
+  else
+    dest="$(pwd -P)/$arg"
+  fi
+  local dest_dir dest_base
+  dest_dir="$(dirname -- "$dest")"
+  dest_base="$(basename -- "$dest")"
+  if [[ -e "$dest" ]]; then
+    die "backup destination already exists: $dest"
+  fi
+  if [[ ! -d "$dest_dir" ]]; then
+    umask 077
+    mkdir -p "$dest_dir" || die "cannot create backup directory: $dest_dir"
+  fi
+  local abs_dir
+  abs_dir="$(cd -- "$dest_dir" && pwd -P)"
+  require_deployment
+  ensure_prod_image
+  compose_prod run --rm --no-deps -v "${abs_dir}:/backup:rw" fetcher \
+    backup "/backup/${dest_base}"
+}
+
+cmd_format() {
+  run_dev ruff format .
+}
+
+cmd_lint() {
+  run_dev ruff check "$@"
+}
+
+cmd_typecheck() {
+  run_dev mypy "$@"
+}
+
+cmd_test() {
+  run_dev pytest "$@"
+}
+
+cmd_check() {
+  bash -n "$ROOT/paperless-portal-fetcher"
+  ensure_dev_image
+  log "Checking formatting..."
+  compose_dev run --rm --no-deps dev ruff format --check .
+  log "Checking lint..."
+  compose_dev run --rm --no-deps dev ruff check .
+  log "Checking types..."
+  compose_dev run --rm --no-deps dev mypy
+  log "Running tests..."
+  compose_dev run --rm --no-deps dev pytest
+  log "Auditing dependencies..."
+  compose_dev run --rm --no-deps dev pip-audit --skip-editable
+  log "All quality gates passed."
+}
+
+cmd_build() {
+  compose_prod_build_image
+  compose_dev build dev
+}
+
+cmd_lock() {
+  require_docker
+  mkdir -p "$ROOT/.uv-cache"
+  chmod 0700 "$ROOT/.uv-cache"
+  docker run --rm \
+    --user "${HOST_UID}:${HOST_GID}" \
+    -e HOME=/uv-cache \
+    -e UV_CACHE_DIR=/uv-cache \
+    -e PIP_TARGET=/tmp/uv-tools \
+    -e PATH=/tmp/uv-tools/bin:/opt/venv/bin:/usr/local/bin:/usr/bin:/bin \
+    -e UV_VERSION="${UV_VERSION}" \
+    -v "${ROOT}:/workspace" \
+    -v "${ROOT}/.uv-cache:/uv-cache" \
+    -w /workspace \
+    "$PYTHON_IMAGE" \
+    sh -eu -c 'pip install --quiet --disable-pip-version-check --no-warn-script-location --no-cache-dir "uv==${UV_VERSION}" && exec /tmp/uv-tools/bin/uv lock "$@"' lock "$@"
+}
+
+cmd_smoke() {
+  compose_prod_build_image
+  local tmp
+  tmp="$(mktemp -d)"
+  umask 077
+  mkdir -p "$tmp/handoff/staging" "$tmp/handoff/consume" "$tmp/data" "$tmp/backups"
+  chmod 0700 "$tmp/handoff/staging" "$tmp/data" "$tmp/backups"
+  chmod 0750 "$tmp/handoff/consume"
+
+  cat >"$tmp/.env" <<'EOF'
+PAPERLESS_HANDOFF_DIR=/handoff
+FETCHER_STATE_DIR=/data
+SMOKE_A_USERNAME=synthetic-smoke-user-a
+SMOKE_A_PASSWORD=synthetic-smoke-password-a
+SMOKE_B_USERNAME=synthetic-smoke-user-b
+SMOKE_B_PASSWORD=synthetic-smoke-password-b
+EOF
+
+  cat >"$tmp/config.yaml" <<'EOF'
+version: 1
+defaults:
+  interval_seconds: 3600
+  request_timeout_seconds: 30
+  max_document_bytes: 1048576
+  max_attempts: 2
+accounts:
+  - id: smoke-a
+    adapter: fixture
+    enabled: true
+    output: smoke/person-a
+    secrets:
+      username: SMOKE_A_USERNAME
+      password: SMOKE_A_PASSWORD
+    settings:
+      pagination_size: 1
+      documents:
+        - remote_id: smoke-doc-1
+          filename: smoke-invoice-1.pdf
+          revision: "1"
+          content: pdf
+          text: Synthetic smoke invoice one
+        - remote_id: smoke-doc-2
+          filename: smoke-invoice-2.pdf
+          revision: "1"
+          content: pdf
+          text: Synthetic smoke invoice two
+  - id: smoke-b
+    adapter: fixture
+    enabled: true
+    output: smoke/person-b
+    secrets:
+      username: SMOKE_B_USERNAME
+      password: SMOKE_B_PASSWORD
+    settings:
+      documents:
+        - remote_id: smoke-doc-shared
+          filename: smoke-invoice-1.pdf
+          revision: "1"
+          content: pdf
+          text: Synthetic smoke invoice one
+EOF
+
+  local project="ppt-smoke-$$"
+  SMOKE_TMP_DIR="$tmp"
+  SMOKE_PROJECT="$project"
+  local -a smoke_compose=(
+    docker compose
+    --project-name "$project"
+    --project-directory "$ROOT"
+    -f "$ROOT/compose.yaml"
+  )
+  export PAPERLESS_HANDOFF_DIR="$tmp/handoff"
+  export FETCHER_STATE_DIR="$tmp/data"
+  export FETCHER_CONFIG_PATH="$tmp/config.yaml"
+  export FETCHER_ENV_FILE="$tmp/.env"
+
+  cleanup_smoke() {
+    set +e
+    if [[ -n "${SMOKE_PROJECT}" ]]; then
+      docker compose --project-name "${SMOKE_PROJECT}" --project-directory "$ROOT" \
+        -f "$ROOT/compose.yaml" down --remove-orphans >/dev/null 2>&1
+    fi
+    if [[ -n "${SMOKE_TMP_DIR}" ]]; then
+      rm -rf -- "${SMOKE_TMP_DIR}"
+    fi
+  }
+  trap cleanup_smoke EXIT
+
+  run() {
+    "${smoke_compose[@]}" run --rm --no-deps fetcher "$@"
+  }
+
+  log "Smoke: non-root runtime identity"
+  local runtime_uid
+  runtime_uid="$(docker run --rm --read-only --cap-drop ALL \
+    --security-opt no-new-privileges:true --entrypoint /usr/bin/id \
+    "$PROD_IMAGE" -u)"
+  if [[ "$runtime_uid" == "0" || -z "$runtime_uid" ]]; then
+    die "smoke production container must not run as root"
+  fi
+
+  log "Smoke: validate"
+  run validate >/dev/null
+  log "Smoke: initial fetch"
+  run fetch --all >/dev/null
+  local count
+  count="$(find "$tmp/handoff/consume" -type f | wc -l | tr -d ' ')"
+  if [[ "$count" != "3" ]]; then
+    find "$tmp/handoff/consume" -type f >&2 || true
+    die "smoke expected 3 delivered files, found ${count}"
+  fi
+  log "Smoke: duplicate-safe restart fetch"
+  run fetch --all >/dev/null
+  count="$(find "$tmp/handoff/consume" -type f | wc -l | tr -d ' ')"
+  if [[ "$count" != "3" ]]; then
+    die "smoke expected duplicate delivery to be suppressed, found ${count} files"
+  fi
+  if find "$tmp/handoff/staging" -type f | grep -q .; then
+    die "smoke left staging files behind"
+  fi
+  log "Smoke: status and adapter listing"
+  run status >"$tmp/status.txt"
+  if ! grep -q '"scheduler": "stopped"' "$tmp/status.txt"; then
+    die "smoke expected scheduler status to be stopped before service start"
+  fi
+  docker run --rm --read-only --cap-drop ALL --security-opt no-new-privileges:true \
+    "$PROD_IMAGE" adapters list >/dev/null
+  log "Smoke: test-account and backup"
+  run test-account --account smoke-a >/dev/null
+  count="$(find "$tmp/handoff/consume" -type f | wc -l | tr -d ' ')"
+  if [[ "$count" != "3" ]]; then
+    die "smoke test-account unexpectedly published files"
+  fi
+  "${smoke_compose[@]}" run --rm --no-deps -v "${tmp}/backups:/backup:rw" fetcher \
+    backup /backup/smoke.sqlite3 >/dev/null
+  [[ -s "$tmp/backups/smoke.sqlite3" ]] || die "smoke backup was not created"
+
+  log "Smoke: scheduler start, status, graceful shutdown"
+  "${smoke_compose[@]}" up -d --no-build fetcher >/dev/null
+  local ready=0
+  local attempt
+  for attempt in $(seq 1 20); do
+    if "${smoke_compose[@]}" exec -T fetcher /opt/venv/bin/paperless-portal-fetcher healthcheck >/dev/null 2>&1; then
+      ready=1
+      break
+    fi
+    sleep 0.25
+  done
+  if [[ "$ready" != "1" ]]; then
+    "${smoke_compose[@]}" logs --no-color fetcher >&2 || true
+    die "smoke scheduler did not become healthy"
+  fi
+  run status >"$tmp/status-running.txt"
+  if ! grep -q '"scheduler": "running"' "$tmp/status-running.txt"; then
+    die "smoke expected scheduler status to be running"
+  fi
+  local container_id
+  container_id="$("${smoke_compose[@]}" ps -q fetcher)"
+  "${smoke_compose[@]}" stop -t 10 fetcher >/dev/null
+  local exit_code output_logs
+  exit_code="$(docker inspect --format '{{.State.ExitCode}}' "$container_id")"
+  if [[ "$exit_code" != "0" ]]; then
+    die "smoke scheduler exited with status ${exit_code} on SIGTERM"
+  fi
+  output_logs="$("${smoke_compose[@]}" logs --no-color fetcher 2>&1 || true)"
+  if ! grep -q 'scheduler_stopped' <<<"$output_logs"; then
+    die "smoke scheduler did not record graceful shutdown"
+  fi
+
+  # Ensure no synthetic credentials appear in service logs or status.
+  local output output_logs
+  output="$(cat "$tmp/status.txt" "$tmp/status-running.txt" <<<"$output_logs")"
+  if grep -q "synthetic-smoke-password" <<<"$output"; then
+    die "smoke detected secret material in logs or status output"
+  fi
+  log "Container smoke test passed."
+}
+
+main() {
+  local command="${1:-help}"
+  if [[ $# -gt 0 ]]; then
+    shift
+  fi
+  case "$command" in
+    help|-h|--help) usage ;;
+    bootstrap) cmd_bootstrap "$@" ;;
+    validate) cmd_validate "$@" ;;
+    up) cmd_up "$@" ;;
+    down) cmd_down "$@" ;;
+    restart) cmd_restart "$@" ;;
+    status) cmd_status "$@" ;;
+    healthcheck) cmd_healthcheck "$@" ;;
+    logs) cmd_logs "$@" ;;
+    fetch) cmd_fetch "$@" ;;
+    test-account) cmd_test_account "$@" ;;
+    adapters) cmd_adapters "$@" ;;
+    retry) cmd_retry "$@" ;;
+    backup) cmd_backup "$@" ;;
+    format) cmd_format "$@" ;;
+    lint) cmd_lint "$@" ;;
+    typecheck) cmd_typecheck "$@" ;;
+    test) cmd_test "$@" ;;
+    check) cmd_check "$@" ;;
+    build) cmd_build "$@" ;;
+    smoke) cmd_smoke "$@" ;;
+    lock) cmd_lock "$@" ;;
+    *) die "unknown command '${command}'; run ./paperless-portal-fetcher help" ;;
+  esac
+}
+
+main "$@"
