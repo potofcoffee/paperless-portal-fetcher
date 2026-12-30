@@ -4,7 +4,7 @@ A self-hosted, Docker-based document fetcher for [Paperless-ngx](https://docs.pa
 
 Many insurers, banks, utilities and other service providers deliver documents to an online inbox instead of sending PDF attachments by email. This project periodically retrieves documents from such portals and delivers them to the Paperless-ngx consumption directory.
 
-**Status:** milestones 1–4 are implemented and tested: Docker-first tooling, strict configuration, the versioned adapter contract, the deterministic `fixture` reference adapter, persistent SQLite state, safe atomic delivery, crash recovery, scheduling and operational commands. An opt-in `vrk` (Mein VRK) adapter is implemented against the adapter contract with synthetic browser tests and operator-controlled session enrollment; its live portal paths remain unverified until an authorized operator completes the checklist in [docs/adapters/vrk.md](docs/adapters/vrk.md). No other production portal adapter is included yet; provider selection is milestone 5. See the [implementation milestones](docs/specs/implementation.md).
+**Status:** milestones 1–4 are implemented and tested: Docker-first tooling, strict configuration, the versioned adapter contract, the deterministic `fixture` reference adapter, persistent SQLite state, safe atomic delivery, crash recovery, scheduling and operational commands. Opt-in `vrk` (Mein VRK) and `pfarrverein_wuerttemberg` (EVPV Pfarrverein Württemberg) adapters are implemented against the adapter contract with offline synthetic browser tests and operator-controlled session enrollment; their live portal paths remain unverified until an authorized operator completes the checklists in [docs/adapters/vrk.md](docs/adapters/vrk.md) and [docs/adapters/pfarrverein_wuerttemberg.md](docs/adapters/pfarrverein_wuerttemberg.md). No other production portal adapter is included yet; provider selection is milestone 5. See the [implementation milestones](docs/specs/implementation.md).
 
 ## How it works
 
@@ -60,6 +60,7 @@ See the [configuration specification](docs/specs/configuration.md), the [configu
 
 - **`fixture`**: deterministic, local reference adapter performing no network requests. It demonstrates pagination, multiple accounts, authentication failures, expired sessions, rate limiting, malformed downloads, duplicate content and recovery scenarios using synthetic data. See [fixture adapter documentation](docs/adapters/fixture.md).
 - **`vrk`**: opt-in Mein VRK adapter for existing personal PDFs from mailbox, contracts and claims, using the normal UI through an isolated Playwright Chromium context packaged in the container. It supports operator-controlled terminal enrollment (`auth --account ID`), private persisted session state, a rolling minimum interval (default 86,400 seconds), provider cooldown, and safe source deferral for unread/ambiguous mailbox rows. Live portal behavior has not been verified in this environment; see [VRK adapter documentation](docs/adapters/vrk.md), [config.vrk.example.yaml](config.vrk.example.yaml) and the live verification checklist before enabling it. All repository tests use synthetic local pages and never contact VRK.
+- **`pfarrverein_wuerttemberg`**: opt-in EVPV Pfarrverein Württemberg adapter for inbox attachments, personal annual/Vorsorgeaufwendungen certificates, Krankheitshilfe decisions and document storage via the normal UI and isolated Playwright context. It supports operator-controlled terminal login enrollment, leaves the remember-me checkbox untouched, protects mailbox read state by never opening unread/ambiguous messages, defers unresolved identity/coverage with sanitized listing issues, excludes generation/upload/mutation actions and excludes original user uploads by default. Live portal paths are unverified; see [adapter documentation](docs/adapters/pfarrverein_wuerttemberg.md), [config.pfarrverein_wuerttemberg.example.yaml](config.pfarrverein_wuerttemberg.example.yaml) and the live verification checklist before enabling. All tests are offline synthetic fixtures and never contact the portal.
 
 Real adapters must be developed and tested separately against each provider's permitted access method.
 
@@ -114,6 +115,7 @@ Filesystem-only delivery cannot share a transaction with Paperless and therefore
 - An uncertain retry requires the retained private staged bytes; if they are missing, the retry fails with a `staged_missing` diagnostic instead of re-downloading.
 - VRK synthetic fixtures cover the documented UI flow, but live selectors, durable identity, original-byte transport, read-state side effects and device-trust persistence must be confirmed by an authorized operator before enabling any source. Passkey login is not automated; unread/ambiguous mailbox rows and unverified sources are deferred or disabled and surfaced in status. VRK does not expose a verified provider revision identifier, so changed bytes under unchanged metadata are not detected without a future explicit recheck mode.
 - The VRK adapter depends on the packaged Playwright Chromium browser and its system libraries (`/ms-playwright`); no browser debugging port or privileged mode is used.
+- The Pfarrverein Württemberg adapter follows the same browser/session/privacy model. Live selectors, read-state preservation, certificate generation semantics, application-detail behavior, document-center provenance and archive handling require authorized live verification; unverified paths remain disabled/deferred and partial coverage is reported in status. No provider revision identifier is observed, so changed bytes under unchanged identity are not detected without a future explicit recheck mode.
 
 ## Security and privacy
 
@@ -130,6 +132,7 @@ See the [operations specification](docs/specs/operations.md) for deployment and 
 - [Adapter contract](docs/specs/adapters.md)
 - [Fixture adapter](docs/adapters/fixture.md)
 - [Mein VRK adapter](docs/adapters/vrk.md)
+- [EVPV Pfarrverein Württemberg adapter](docs/adapters/pfarrverein_wuerttemberg.md)
 - [Configuration and secret handling](docs/specs/configuration.md)
 - [State, deduplication and delivery](docs/specs/delivery.md)
 - [Operations, security and deployment](docs/specs/operations.md)

@@ -658,3 +658,40 @@ accounts:
     ]:
         with pytest.raises(InvalidConfiguration, match=fragment):
             _parse(tmp_path, vrk_config(sources))
+
+
+def test_pfarrverein_sources_validation(tmp_path: Path) -> None:
+    def pfarr_config(sources: str | None) -> str:
+        settings = "" if sources is None else f"    settings:\n      sources: {sources}\n"
+        return f"""
+version: 1
+accounts:
+  - id: membership-a
+    adapter: pfarrverein_wuerttemberg
+    enabled: false
+    output: pfarr/inbox
+    secrets: {{username: USER_A, password: PASS_A}}
+{settings}"""
+
+    default = _parse(tmp_path, pfarr_config(None))
+    assert default.accounts[0].settings["sources"] == (
+        "inbox",
+        "personal_downloads",
+        "disease_aid",
+        "document_center",
+    )
+    subset = _parse(tmp_path, pfarr_config("[inbox, disease_aid]"))
+    assert subset.accounts[0].settings["sources"] == ("inbox", "disease_aid")
+    archive = _parse(tmp_path, pfarr_config("[archive]"))
+    assert archive.accounts[0].settings["sources"] == ("archive",)
+    for sources, fragment in [
+        ("[]", "too few items"),
+        ("[inbox, inbox]", "must be unique"),
+        ("[inbox, unknown]", "not one of the allowed options"),
+        (
+            "[inbox, personal_downloads, disease_aid, document_center, archive, inbox]",
+            "too many items",
+        ),
+    ]:
+        with pytest.raises(InvalidConfiguration, match=fragment):
+            _parse(tmp_path, pfarr_config(sources))

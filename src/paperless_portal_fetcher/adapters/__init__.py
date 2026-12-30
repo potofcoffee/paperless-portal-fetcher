@@ -16,11 +16,13 @@ def build_default_registry() -> AdapterRegistry:
 
     from ..core.registry import AdapterRegistry
     from .fixture import FixtureAdapter
+    from .pfarrverein_wuerttemberg import PfarrvereinWuerttembergAdapter
     from .vrk import VrkAdapter
 
     registry = AdapterRegistry()
     registry.register(FixtureAdapter)
     registry.register(VrkAdapter)
+    registry.register(PfarrvereinWuerttembergAdapter)
     return registry
 
 

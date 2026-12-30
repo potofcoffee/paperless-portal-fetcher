@@ -79,10 +79,16 @@ def test_adapters_list_requires_no_configuration(
     assert code == 0
     payload = json.loads(capsys.readouterr().out)
     adapters = payload["adapters"]
-    assert [item["adapter_id"] for item in adapters] == ["fixture", "vrk"]
-    vrk = adapters[1]
-    assert vrk["minimum_interval_seconds"] == 86400
-    assert vrk["supports_interactive_enrollment"] is True
+    assert [item["adapter_id"] for item in adapters] == [
+        "fixture",
+        "pfarrverein_wuerttemberg",
+        "vrk",
+    ]
+    by_id = {item["adapter_id"]: item for item in adapters}
+    assert by_id["vrk"]["minimum_interval_seconds"] == 86400
+    assert by_id["vrk"]["supports_interactive_enrollment"] is True
+    assert by_id["pfarrverein_wuerttemberg"]["minimum_interval_seconds"] == 86400
+    assert by_id["pfarrverein_wuerttemberg"]["supports_interactive_enrollment"] is True
     assert adapters[0]["required_secrets"] == ["username", "password"]
     assert "password" not in json.dumps(adapters[0]).lower().replace(
         '"required_secrets": ["username", "password"]', ""

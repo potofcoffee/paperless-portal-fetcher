@@ -13,6 +13,8 @@ defaults:
 adapters:
   vrk:
     minimum_interval_seconds: 86400
+  pfarrverein_wuerttemberg:
+    minimum_interval_seconds: 86400
 
 accounts:
   - id: fixture-a

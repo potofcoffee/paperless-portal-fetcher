@@ -1,0 +1,21 @@
+# Synthetic opt-in example for the EVPV Pfarrverein Württemberg adapter.
+# Keep disabled until explicit authorization, reviewed credentials, and an
+# operator live smoke test are complete for each enabled source.
+version: 1
+
+adapters:
+  pfarrverein_wuerttemberg:
+    # Recommended rolling 24-hour minimum; deliberate reductions must be documented.
+    minimum_interval_seconds: 86400
+
+accounts:
+  - id: membership-a
+    adapter: pfarrverein_wuerttemberg
+    enabled: false
+    output: person-a/pfarrverein
+    secrets:
+      username: EVPV_A_USERNAME
+      password: EVPV_A_PASSWORD
+    settings:
+      # Omit unverified sources; archive is deferred until separately verified.
+      sources: [inbox, personal_downloads, disease_aid, document_center]

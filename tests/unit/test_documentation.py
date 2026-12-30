@@ -92,6 +92,8 @@ def test_readme_matches_implemented_commands_and_status() -> None:
         "docs/adapters/fixture.md",
         "docs/adapters/vrk.md",
         "config.vrk.example.yaml",
+        "docs/adapters/pfarrverein_wuerttemberg.md",
+        "config.pfarrverein_wuerttemberg.example.yaml",
     ]:
         assert (ROOT / spec).exists()
 

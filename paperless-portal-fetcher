@@ -485,6 +485,9 @@ with sync_playwright() as p:
   if ! grep -q '"minimum_interval_seconds": 86400' "$tmp/adapters.txt"; then
     die "smoke adapter listing did not include the VRK timing default"
   fi
+  if ! grep -q '"adapter_id": "pfarrverein_wuerttemberg"' "$tmp/adapters.txt"; then
+    die "smoke adapter listing did not include pfarrverein_wuerttemberg"
+  fi
   log "Smoke: test-account and backup"
   run test-account --account smoke-a >/dev/null
   count="$(find "$tmp/handoff/consume" -type f | wc -l | tr -d ' ')"

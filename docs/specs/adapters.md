@@ -1,6 +1,6 @@
 # Adapter contract
 
-Status: contract version 1 is implemented in `src/paperless_portal_fetcher/adapters/base.py` with strict settings schemas in `core/settings_schema.py` and the explicit registry in `core/registry.py`. The bundled `fixture` adapter is the deterministic reference implementation. The opt-in `vrk` adapter implements the contract with synthetic browser tests and operator-controlled enrollment; live VRK verification remains outstanding. See [Mein VRK adapter](../adapters/vrk.md).
+Status: contract version 1 is implemented in `src/paperless_portal_fetcher/adapters/base.py` with strict settings schemas in `core/settings_schema.py` and the explicit registry in `core/registry.py`. The bundled `fixture` adapter is the deterministic reference implementation. The opt-in `vrk` and `pfarrverein_wuerttemberg` adapters implement the contract with synthetic browser tests, deferred coverage reporting and operator-controlled enrollment; live verification remains outstanding for both. See [Mein VRK adapter](../adapters/vrk.md) and [EVPV Pfarrverein Württemberg adapter](../adapters/pfarrverein_wuerttemberg.md).
 
 ## Responsibilities
 
